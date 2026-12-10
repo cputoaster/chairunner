@@ -1,0 +1,46 @@
+name: "ChaiRunner"
+version: "0.1.0"
+slug: "chairunner"
+description: "Guarded Home Assistant REST/WebSocket to AI CLI bridge (Antigravity, Claude Code, OpenCode, or custom)"
+url: "https://github.com/cputoaster/chairunner"
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+homeassistant_api: true
+hassio_api: false
+ingress: true
+ingress_port: 7681
+panel_icon: mdi:tea
+panel_title: "ChaiRunner"
+options:
+  agent_profile: antigravity
+  model: "gemini-pro-orchestrator-neon"
+  mode: shadow
+  allowed_service_domains:
+    - persistent_notification
+  event_coalesce_seconds: 30
+  event_cooldown_minutes: 15
+  watch_entities: []
+  extra_env: []
+  resume_on_restart: false
+schema:
+  agent_profile: list(antigravity|claude_code|opencode|custom)
+  model: str?
+  agent_command: str?
+  custom_install_command: str?
+  local_llm_base_url: str?
+  local_llm_model: str?
+  local_llm_api_key: password?
+  extra_env:
+    - str
+  mode: list(shadow|active)
+  allowed_service_domains:
+    - str
+  event_coalesce_seconds: int(5,300)
+  event_cooldown_minutes: int(1,120)
+  watch_entities:
+    - str
+  resume_on_restart: bool

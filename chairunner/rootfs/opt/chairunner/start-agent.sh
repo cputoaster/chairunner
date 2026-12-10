@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+export HOME=/data
+export PATH="/data/.local/bin:/data/.opencode/bin:/data/bin:/usr/local/bin:/usr/bin:/bin"
+cd /data/workspace || exit 1
+
+OPTIONS_FILE="${CHAIRUNNER_OPTIONS_PATH:-/data/options.json}"
+
+opt_str() {
+    local key="$1"
+    local default="${2:-}"
+    if [ -f "$OPTIONS_FILE" ]; then
+        jq -r --arg k "$key" --arg d "$default" '.[$k] // $d | if . == null then $d else tostring end' "$OPTIONS_FILE"
+    else
+        echo "$default"
+    fi
+}
+
+BOOTSTRAP_PROMPT="Read AGENTS.md (and HOME.md if present) plus schedules.md. Run 'ha-api ping' and 'ha-api health' to verify connectivity, start 'ha-wait-event' as a background task so Home Assistant events wake you, and restore any recurring schedules listed in schedules.md."
+
+while true; do
+    PROFILE="$(opt_str agent_profile antigravity)"
+    MODEL="$(opt_str model '')"
+    AGENT_CMD="$(opt_str agent_command '')"
+    RESUME="$(opt_str resume_on_restart false)"
+    LOCAL_LLM_URL="$(opt_str local_llm_base_url '')"
+    LOCAL_LLM_MODEL="$(opt_str local_llm_model '')"
+
+    echo "============================================================"
+    echo "[ChaiRunner] Profile=${PROFILE} | Model=${MODEL:-default} | $(date)"
+    echo "============================================================"
+
+    if [ -n "$AGENT_CMD" ]; then
+        bash -lc "$AGENT_CMD"
+        RC=$?
+    elif [ "$PROFILE" = "antigravity" ]; then
+        while ! agy login --status >/dev/null 2>&1; do
+            echo ""
+            echo "[ChaiRunner] Antigravity CLI is not signed in yet."
+            echo "[ChaiRunner] Follow the URL below in your browser and paste the code:"
+            echo ""
+            agy login --no-browser || true
+            sleep 2
+        done
+
+        ARGS=(--remote-control)
+        if [ -n "$MODEL" ]; then
+            ARGS+=(--model "$MODEL")
+        fi
+        if [ "$RESUME" = "true" ]; then
+            ARGS+=(--continue)
+        else
+            ARGS+=(-i "$BOOTSTRAP_PROMPT")
+        fi
+        agy "${ARGS[@]}"
+        RC=$?
+    elif [ "$PROFILE" = "claude_code" ]; then
+        ARGS=()
+        if [ -n "$MODEL" ] && [[ "$MODEL" != gemini-* ]]; then
+            ARGS+=(--model "$MODEL")
+        fi
+        if [ "$RESUME" = "true" ]; then
+            ARGS+=(--continue)
+        fi
+        ARGS+=("$BOOTSTRAP_PROMPT")
+        claude "${ARGS[@]}"
+        RC=$?
+    elif [ "$PROFILE" = "opencode" ]; then
+        ARGS=(/data/workspace)
+        if [ -z "$LOCAL_LLM_URL" ] || [ -z "$LOCAL_LLM_MODEL" ]; then
+            if [ -n "$MODEL" ] && [[ "$MODEL" == */* ]]; then
+                ARGS+=(--model "$MODEL")
+            fi
+        fi
+        opencode "${ARGS[@]}"
+        RC=$?
+    else
+        echo "[ChaiRunner] Profile '${PROFILE}' requires agent_command to be set."
+        echo "[ChaiRunner] Dropping to interactive bash shell."
+        bash
+        RC=$?
+    fi
+
+    echo ""
+    echo "[ChaiRunner] Agent exited with code ${RC}. Restarting in 10s (Ctrl+C for shell)..."
+    sleep 10 || bash
+done

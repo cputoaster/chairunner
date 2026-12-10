@@ -1,0 +1,73 @@
+configuration:
+  agent_profile:
+    name: AI CLI Profile
+    description: >-
+      Select which AI CLI to install on first start and launch inside tmux
+      (antigravity, claude_code, opencode, or custom).
+  model:
+    name: Default Model
+    description: >-
+      Model slug passed to the CLI (e.g. gemini-pro-orchestrator-neon for
+      Antigravity, or a Claude model alias for Claude Code). Leave blank for
+      CLI default.
+  agent_command:
+    name: Custom Agent Command
+    description: >-
+      Optional full shell command overriding the default profile launcher inside
+      tmux (for example custom flags, claude --remote-control, or grok).
+  custom_install_command:
+    name: Custom Install Command
+    description: >-
+      Optional shell command run once on first start when agent_profile is set
+      to custom.
+  local_llm_base_url:
+    name: Local LLM Base URL (OpenCode)
+    description: >-
+      OpenAI-compatible endpoint URL (e.g. http://host:1234/v1 for LM Studio or
+      http://host:11434/v1 for Ollama). When set with Local LLM Model,
+      generates /data/.config/opencode/opencode.json automatically.
+  local_llm_model:
+    name: Local LLM Model ID (OpenCode)
+    description: >-
+      Exact model identifier served by your local OpenAI-compatible endpoint.
+  local_llm_api_key:
+    name: Local LLM API Key (OpenCode)
+    description: >-
+      Optional API key for the local OpenAI-compatible endpoint (defaults to
+      "local" when omitted).
+  extra_env:
+    name: Extra Environment Variables
+    description: >-
+      Optional KEY=VALUE pairs exported into the agent tmux session (e.g.
+      XAI_API_KEY=... or ANTHROPIC_API_KEY=...).
+  mode:
+    name: Bridge Mode
+    description: >-
+      In shadow mode, ha-api call-service blocks all domains not listed in
+      Allowed Service Domains (HTTP 403). In active mode, all service calls are
+      forwarded.
+  allowed_service_domains:
+    name: Allowed Service Domains (Shadow Mode)
+    description: >-
+      Home Assistant service domains permitted while Bridge Mode is set to
+      shadow.
+  event_coalesce_seconds:
+    name: Event Coalesce Window (seconds)
+    description: >-
+      Wait window after a watched state_changed event arrives to batch nearby
+      events before waking ha-wait-event.
+  event_cooldown_minutes:
+    name: Per-Entity Event Cooldown (minutes)
+    description: >-
+      Minimum interval between queued state_changed wakeups for the same
+      entity_id. Manual chairunner_trigger events bypass cooldown.
+  watch_entities:
+    name: Watched Entities
+    description: >-
+      List of Home Assistant entity_ids whose state changes are queued for
+      ha-wait-event.
+  resume_on_restart:
+    name: Resume Previous Session on Restart
+    description: >-
+      When true, passes --continue to Antigravity/Claude Code on container
+      restart instead of starting a fresh context from AGENTS.md.

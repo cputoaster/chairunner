@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME=/data
+export TERM="${TERM:-xterm-256color}"
+export PATH="/data/.local/bin:/data/.opencode/bin:/data/bin:/usr/local/bin:/usr/bin:/bin"
+
+OPTIONS_FILE="${CHAIRUNNER_OPTIONS_PATH:-/data/options.json}"
+
+mkdir -p \
+    /data/workspace/memory \
+    /data/events \
+    /data/bin \
+    /data/.local/bin \
+    /data/.opencode/bin \
+    /data/.gemini/antigravity-cli \
+    /data/.claude \
+    /data/.config/opencode
+
+opt_str() {
+    local key="$1"
+    local default="${2:-}"
+    if [ -f "$OPTIONS_FILE" ]; then
+        jq -r --arg k "$key" --arg d "$default" '.[$k] // $d | if . == null then $d else tostring end' "$OPTIONS_FILE"
+    else
+        echo "$default"
+    fi
+}
+
+AGENT_PROFILE="$(opt_str agent_profile antigravity)"
+CUSTOM_INSTALL_CMD="$(opt_str custom_install_command '')"
+LOCAL_LLM_URL="$(opt_str local_llm_base_url '')"
+LOCAL_LLM_MODEL="$(opt_str local_llm_model '')"
+LOCAL_LLM_KEY="$(opt_str local_llm_api_key '')"
+
+echo "[ChaiRunner] Selected agent_profile: ${AGENT_PROFILE}"
+
+# 1. On-demand CLI installation into persistent /data (nothing baked into image)
+case "$AGENT_PROFILE" in
+    antigravity)
+        if ! command -v agy >/dev/null 2>&1; then
+            echo "[ChaiRunner] Installing Antigravity CLI (agy) into /data/.local/bin..."
+            curl -fsSL https://antigravity.google/cli/install.sh | bash
+        fi
+        ;;
+    claude_code)
+        if ! command -v claude >/dev/null 2>&1; then
+            echo "[ChaiRunner] Installing Claude Code CLI into /data/.local/bin..."
+            curl -fsSL https://claude.ai/install.sh | bash
+        fi
+        ;;
+    opencode)
+        if ! command -v opencode >/dev/null 2>&1; then
+            echo "[ChaiRunner] Installing OpenCode CLI into /data/.opencode/bin..."
+            curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path
+        fi
+        ;;
+    custom)
+        if [ -n "$CUSTOM_INSTALL_CMD" ] && [ ! -f /data/.custom_cli_installed ]; then
+            echo "[ChaiRunner] Running custom_install_command..."
+            bash -lc "$CUSTOM_INSTALL_CMD"
+            touch /data/.custom_cli_installed
+        fi
+        ;;
+esac
+
+# 2. Seed Antigravity CLI settings.json on first run
+AGY_SETTINGS="/data/.gemini/antigravity-cli/settings.json"
+if [ ! -f "$AGY_SETTINGS" ]; then
+    cat >"$AGY_SETTINGS" <<'EOF'
+{
+  "trustedWorkspaces": ["/data/workspace"],
+  "colorScheme": "terminal",
+  "altScreenMode": "always",
+  "enableTerminalSandbox": false,
+  "toolPermission": "request-review",
+  "permissions": {
+    "allow": [
+      "command(ha-api health)",
+      "command(ha-api ping)",
+      "command(ha-api get)",
+      "command(ha-api states)",
+      "command(ha-api history)",
+      "command(ha-api stats)",
+      "command(ha-api template)",
+      "command(ha-api notify)",
+      "command(ha-wait-event)",
+      "command(python3)",
+      "command(curl)",
+      "write_file(/data/workspace)"
+    ],
+    "ask": [
+      "command(ha-api call-service)"
+    ]
+  }
+}
+EOF
+fi
+
+# 3. Seed Claude Code settings.json on first run
+CLAUDE_SETTINGS="/data/.claude/settings.json"
+if [ ! -f "$CLAUDE_SETTINGS" ]; then
+    cat >"$CLAUDE_SETTINGS" <<'EOF'
+{
+  "permissions": {
+    "allow": [
+      "Bash(ha-api health*)",
+      "Bash(ha-api ping*)",
+      "Bash(ha-api get*)",
+      "Bash(ha-api states*)",
+      "Bash(ha-api history*)",
+      "Bash(ha-api stats*)",
+      "Bash(ha-api template*)",
+      "Bash(ha-api notify*)",
+      "Bash(ha-wait-event*)",
+      "Bash(python3 *)",
+      "Bash(curl *)",
+      "Write(/data/workspace/**)",
+      "Edit(/data/workspace/**)"
+    ],
+    "ask": [
+      "Bash(ha-api call-service*)"
+    ]
+  }
+}
+EOF
+fi
+
+# 4. Generate OpenCode local LLM config whenever base URL and model are set
+if [ -n "$LOCAL_LLM_URL" ] && [ -n "$LOCAL_LLM_MODEL" ]; then
+    echo "[ChaiRunner] Writing /data/.config/opencode/opencode.json for ${LOCAL_LLM_MODEL}..."
+    python3 /opt/chairunner/opencode_config.py \
+        /data/.config/opencode/opencode.json \
+        "$LOCAL_LLM_URL" \
+        "$LOCAL_LLM_MODEL" \
+        "$LOCAL_LLM_KEY"
+fi
+
+# 5. Seed workspace instructions (never overwrite user edits)
+if [ ! -f /data/workspace/AGENTS.md ]; then
+    cp /opt/chairunner/workspace_seed/AGENTS.md /data/workspace/AGENTS.md
+fi
+if [ ! -f /data/workspace/schedules.md ]; then
+    cp /opt/chairunner/workspace_seed/schedules.md /data/workspace/schedules.md
+fi
+ln -sfn AGENTS.md /data/workspace/CLAUDE.md
+ln -sfn AGENTS.md /data/workspace/GEMINI.md
+
+# 6. Start ha_bridge.py with SUPERVISOR_TOKEN in its own environment
+echo "[ChaiRunner] Starting HA WebSocket + shadow proxy bridge on 127.0.0.1:8765..."
+/opt/chairunner/venv/bin/python3 /opt/chairunner/ha_bridge.py &
+BRIDGE_PID=$!
+
+for _ in $(seq 1 30); do
+    if curl -fsS http://127.0.0.1:8765/health >/dev/null 2>&1; then
+        break
+    fi
+    if ! kill -0 "$BRIDGE_PID" >/dev/null 2>&1; then
+        echo "[ChaiRunner] ERROR: ha_bridge.py exited prematurely." >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+
+if ! curl -fsS http://127.0.0.1:8765/health >/dev/null 2>&1; then
+    echo "[ChaiRunner] ERROR: ha_bridge.py failed health check." >&2
+    exit 1
+fi
+echo "[ChaiRunner] Bridge healthy."
+
+# 7. Strip Supervisor tokens before launching tmux / ttyd / AI CLIs
+unset SUPERVISOR_TOKEN HASSIO_TOKEN
+
+# Export optional extra_env entries (KEY=VALUE)
+if [ -f "$OPTIONS_FILE" ]; then
+    while IFS= read -r kv; do
+        if [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+            export "${kv?}"
+        fi
+    done < <(jq -r '.extra_env[]? // empty' "$OPTIONS_FILE")
+fi
+
+# 8. Start detached tmux session hosting the configured AI CLI
+if ! tmux has-session -t chairunner 2>/dev/null; then
+    tmux new-session -d -s chairunner -c /data/workspace /opt/chairunner/start-agent.sh
+    tmux set-option -t chairunner -g mouse on
+    tmux set-option -t chairunner -g history-limit 20000
+fi
+
+# 9. Attach HA Ingress web terminal (ttyd) to the tmux session
+TTYD_WRITABLE_FLAG=""
+if ttyd --help 2>&1 | grep -q -- "-W"; then
+    TTYD_WRITABLE_FLAG="-W"
+fi
+echo "[ChaiRunner] Starting ttyd on port 7681..."
+exec ttyd $TTYD_WRITABLE_FLAG -p 7681 -t fontSize=14 tmux attach -t chairunner
