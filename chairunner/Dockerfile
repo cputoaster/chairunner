@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.13-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -10,19 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     procps \
     tmux \
+    ttyd \
     unzip \
     zstd \
     && rm -rf /var/lib/apt/lists/*
-
-RUN arch="$(uname -m)" \
-    && case "$arch" in \
-        aarch64|arm64) ttyd_bin="ttyd.aarch64"; ttyd_sha="b38acadd89d1d396a0f5649aa52c539edbad07f4bc7348b27b4f4b7219dd4165" ;; \
-        x86_64|amd64) ttyd_bin="ttyd.x86_64"; ttyd_sha="8a217c968aba172e0dbf3f34447218dc015bc4d5e59bf51db2f2cd12b7be4f55" ;; \
-        *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL -o /usr/local/bin/ttyd "https://github.com/tsl0922/ttyd/releases/download/1.7.7/${ttyd_bin}" \
-    && echo "${ttyd_sha}  /usr/local/bin/ttyd" | sha256sum -c - \
-    && chmod +x /usr/local/bin/ttyd
 
 RUN python3 -m venv /opt/chairunner/venv \
     && /opt/chairunner/venv/bin/pip install --no-cache-dir --upgrade pip \
