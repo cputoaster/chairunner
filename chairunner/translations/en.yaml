@@ -51,6 +51,11 @@ configuration:
     description: >-
       Home Assistant service domains permitted while Bridge Mode is set to
       shadow.
+  allowed_events:
+    name: Allowed Events (Shadow Mode)
+    description: >-
+      Home Assistant event types permitted via ha-api fire-event while Bridge
+      Mode is set to shadow.
   event_coalesce_seconds:
     name: Event Coalesce Window (seconds)
     description: >-

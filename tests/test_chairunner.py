@@ -226,6 +226,7 @@ class TestShadowProxy(AioHTTPTestCase):
                 {
                     "mode": "shadow",
                     "allowed_service_domains": ["persistent_notification"],
+                    "allowed_events": ["allowed_plan_event"],
                     "watch_entities": [],
                 }
             ),
@@ -247,9 +248,17 @@ class TestShadowProxy(AioHTTPTestCase):
             )
             return web.json_response([])
 
+        async def mock_event(request: web.Request) -> web.Response:
+            ev = request.match_info["event_type"]
+            self.upstream_calls.append(
+                ("POST", f"/events/{ev}", request.headers.get("Authorization", ""))
+            )
+            return web.json_response({"message": f"Event {ev} fired."})
+
         upstream = web.Application()
         upstream.router.add_get("/", mock_ping)
         upstream.router.add_post("/services/{domain}/{service}", mock_service)
+        upstream.router.add_post("/events/{event_type}", mock_event)
         self.upstream_runner = web.AppRunner(upstream)
         await self.upstream_runner.setup()
         self.upstream_site = web.TCPSite(self.upstream_runner, "127.0.0.1", 0)
@@ -307,6 +316,42 @@ class TestShadowProxy(AioHTTPTestCase):
         resp = await self.client.post(
             "/ha/services/number/set_value",
             json={"entity_id": "number.test", "value": 1},
+        )
+        self.assertEqual(resp.status, 200)
+
+    async def test_shadow_mode_blocks_and_allows_events(self) -> None:
+        # Disallowed event blocked with 403 in shadow mode
+        resp = await self.client.post(
+            "/ha/events/disallowed_event",
+            json={"foo": "bar"},
+        )
+        self.assertEqual(resp.status, 403)
+        body = await resp.json()
+        self.assertEqual(body["error"], "blocked_by_shadow_mode")
+
+        # Allowlisted event passes in shadow mode
+        resp = await self.client.post(
+            "/ha/events/allowed_plan_event",
+            json={"created": "2026-12-11T12:00+01:00"},
+        )
+        self.assertEqual(resp.status, 200)
+
+        # Active mode permits any event
+        time.sleep(0.02)
+        self.options_path.write_text(
+            json.dumps(
+                {
+                    "mode": "active",
+                    "allowed_service_domains": ["persistent_notification"],
+                    "allowed_events": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(self.options_path, (time.time() + 1, time.time() + 1))
+        resp = await self.client.post(
+            "/ha/events/disallowed_event",
+            json={"foo": "bar"},
         )
         self.assertEqual(resp.status, 200)
 

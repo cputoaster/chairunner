@@ -7,11 +7,11 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - You do **not** have `/config` filesystem access or `SUPERVISOR_TOKEN`.
 - All Home Assistant access goes through `ha-api`, which talks to a local bridge (`127.0.0.1:8765`).
 - Check your current mode anytime with `ha-api health`.
-- In `shadow` mode, `ha-api call-service` blocks all domains not listed in `allowed_service_domains` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
+- In `shadow` mode, `ha-api call-service` blocks all domains not listed in `allowed_service_domains` and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
 
 ## Available Home Assistant Commands (`ha-api`)
 
-- `ha-api health` — bridge status, `mode`, `allowed_service_domains`, `watch_entities`
+- `ha-api health` — bridge status, `mode`, `allowed_service_domains`, `allowed_events`, `watch_entities`
 - `ha-api ping` — check HA Core API
 - `ha-api get <entity_id> [--attrs]` — current state (add `--attrs` for attributes)
 - `ha-api states [--domain <d>] [--match <glob>]` — list entities
@@ -20,6 +20,7 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - `ha-api template '<jinja>'` — render a Home Assistant Jinja2 template
 - `ha-api notify --title "..." --message "..."` — create a Home Assistant persistent notification
 - `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
+- `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 
 ## Reactive Event Loop (`ha-wait-event`)
 

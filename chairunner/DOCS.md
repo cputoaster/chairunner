@@ -14,7 +14,7 @@
 - ChaiRunner does **not** mount `/config`.
 - `ha_bridge.py` holds `SUPERVISOR_TOKEN` and exposes a local HTTP bridge on `127.0.0.1:8765`.
 - `SUPERVISOR_TOKEN` and `HASSIO_TOKEN` are unset before `tmux` starts.
-- In `shadow` mode (default), `ha-api call-service` returns `HTTP 403` for any domain not listed in `allowed_service_domains` (default: `persistent_notification`).
+- In `shadow` mode (default), `ha-api call-service` returns `HTTP 403` for any domain not listed in `allowed_service_domains` (default: `persistent_notification`), and `ha-api fire-event` returns `HTTP 403` for any event not listed in `allowed_events` (default: `[]`).
 
 ## Using `ha-api` and Event Triggers
 
@@ -28,6 +28,7 @@ Available commands inside the agent workspace (`/data/workspace`):
 - `ha-api template '<jinja>'` — render a Home Assistant template
 - `ha-api notify --title "..." --message "..."` — create a persistent notification
 - `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
+- `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 - `ha-wait-event [--timeout 3600]` — block until debounced HA events arrive
 
 ### Firing a Manual Event from Home Assistant

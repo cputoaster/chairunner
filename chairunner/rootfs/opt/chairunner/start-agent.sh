@@ -51,10 +51,27 @@ while true; do
         if [ "$RESUME" = "true" ]; then
             ARGS+=(--continue)
         else
-            ARGS+=(-i "$BOOTSTRAP_PROMPT")
+            clear
+            # agy --remote-control ignores -i on startup, so inject bootstrap once RC is ready
+            (
+                for _ in $(seq 1 45); do
+                    if tmux capture-pane -p -t chairunner 2>/dev/null | grep -q "Remote control on"; then
+                        sleep 2
+                        tmux send-keys -t chairunner -l "$BOOTSTRAP_PROMPT"
+                        tmux send-keys -t chairunner Enter
+                        exit 0
+                    fi
+                    sleep 1
+                done
+            ) &
+            BOOTSTRAP_PID=$!
         fi
         agy "${ARGS[@]}"
         RC=$?
+        if [ -n "${BOOTSTRAP_PID:-}" ]; then
+            kill "$BOOTSTRAP_PID" >/dev/null 2>&1 || true
+            unset BOOTSTRAP_PID
+        fi
     elif [ "$PROFILE" = "claude_code" ]; then
         ARGS=()
         if [ -n "$MODEL" ] && [[ "$MODEL" != gemini-* ]]; then

@@ -84,6 +84,10 @@ def main(argv: list[str] | None = None) -> int:
     p_svc.add_argument("service")
     p_svc.add_argument("--json", dest="payload", default="{}", help="JSON service data object")
 
+    p_evt = sub.add_parser("fire-event", help="Fire a Home Assistant event (subject to shadow mode)")
+    p_evt.add_argument("event_type")
+    p_evt.add_argument("--json", dest="payload", default="{}", help="JSON event data object")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "health":
@@ -168,6 +172,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return _print_result(
             *_request("POST", f"/ha/services/{args.domain}/{args.service}", payload)
+        )
+
+    if args.cmd == "fire-event":
+        try:
+            payload = json.loads(args.payload)
+            if not isinstance(payload, dict):
+                raise ValueError("JSON payload must be an object")
+        except Exception as exc:
+            print(f"Invalid --json payload: {exc}", file=sys.stderr)
+            return 1
+        return _print_result(
+            *_request("POST", f"/ha/events/{urllib.parse.quote(args.event_type)}", payload)
         )
 
     return 1

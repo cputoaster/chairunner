@@ -7,8 +7,8 @@
 ## Highlights
 
 - **No AI binaries redistributed:** Your selected CLI (`agy`, `claude`, or `opencode`) is downloaded on first start directly from its official installer into persistent `/data`.
-- **Unbypassable shadow mode:** `ha_bridge.py` holds `SUPERVISOR_TOKEN` in a separate process and exposes a local proxy (`127.0.0.1:8765`) for `ha-api`, while `SUPERVISOR_TOKEN` and `HASSIO_TOKEN` are **unset** inside the `tmux` / AI shell. In `shadow` mode (default), mutating `call-service` calls are blocked (`HTTP 403`) unless the domain is in `allowed_service_domains` (default: `persistent_notification`).
-- **No `/config` mount:** The agent cannot edit your YAML files directly; it interacts with Home Assistant strictly via `ha-api` (`ping`, `get`, `states`, `history`, `stats`, `template`, `notify`, and guarded `call-service`).
+- **Unbypassable shadow mode:** `ha_bridge.py` holds `SUPERVISOR_TOKEN` in a separate process and exposes a local proxy (`127.0.0.1:8765`) for `ha-api`, while `SUPERVISOR_TOKEN` and `HASSIO_TOKEN` are **unset** inside the `tmux` / AI shell. In `shadow` mode (default), mutating `call-service` and `fire-event` calls are blocked (`HTTP 403`) unless explicitly listed in `allowed_service_domains` (default: `persistent_notification`) or `allowed_events` (default: `[]`).
+- **No `/config` mount:** The agent cannot edit your YAML files directly; it interacts with Home Assistant strictly via `ha-api` (`ping`, `get`, `states`, `history`, `stats`, `template`, `notify`, and guarded `call-service` / `fire-event`).
 - **Reactive WebSocket event wakeup:** `ha_bridge.py` listens to `ws://supervisor/core/websocket` for `state_changed` (filtered to `watch_entities` with per-entity cooldown) and custom `chairunner_trigger` events, writing them to `/data/events/queue.jsonl`. The agent runs `ha-wait-event` as a background task, waking cleanly when coalesced events arrive — without fragile `tmux send-keys` injection.
 - **Multi-CLI + local LLM ready:**
   - `antigravity` (`agy --remote-control`, default model `gemini-pro-orchestrator-neon`)

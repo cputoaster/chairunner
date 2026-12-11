@@ -39,6 +39,7 @@ def load_options(options_path: str | Path) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "mode": "shadow",
         "allowed_service_domains": ["persistent_notification"],
+        "allowed_events": [],
         "event_coalesce_seconds": 30,
         "event_cooldown_minutes": 15,
         "watch_entities": [],
@@ -86,6 +87,18 @@ def is_service_allowed(
     if mode == "active":
         return True, allowed
     return domain in allowed, allowed
+
+
+def is_event_allowed(
+    event_type: str, options: dict[str, Any]
+) -> tuple[bool, list[str]]:
+    """Enforce shadow mode event allowlist for ha-api fire-event."""
+    mode = str(options.get("mode") or "shadow").strip().lower()
+    allowed_raw = options.get("allowed_events") or []
+    allowed = [str(e).strip() for e in allowed_raw if str(e).strip()]
+    if mode == "active":
+        return True, allowed
+    return event_type in allowed, allowed
 
 
 class EventProcessor:
@@ -209,6 +222,7 @@ class HABridgeApp:
         app.router.add_post("/ha/template", self.handle_template)
         app.router.add_post("/ha/stats", self.handle_stats)
         app.router.add_post("/ha/services/{domain}/{service}", self.handle_service)
+        app.router.add_post("/ha/events/{event_type}", self.handle_event)
         app.on_startup.append(self.on_startup)
         app.on_cleanup.append(self.on_cleanup)
         return app
@@ -261,6 +275,7 @@ class HABridgeApp:
                 "ws_connected": self.ws_connected,
                 "mode": opts.get("mode", "shadow"),
                 "allowed_service_domains": opts.get("allowed_service_domains", []),
+                "allowed_events": opts.get("allowed_events", []),
                 "watch_entities": opts.get("watch_entities", []),
             }
         )
@@ -380,6 +395,36 @@ class HABridgeApp:
         except Exception:
             return web.json_response({"error": "invalid_json"}, status=400)
         return await self._proxy_rest("POST", f"/services/{domain}/{service}", json_body=body)
+
+    async def handle_event(self, request: web.Request) -> web.Response:
+        event_type = request.match_info["event_type"]
+        opts = self.options_store.get()
+        allowed, allowlist = is_event_allowed(event_type, opts)
+        if not allowed:
+            logger.warning(
+                "Blocked event %s in shadow mode (allowed_events=%s)",
+                event_type,
+                allowlist,
+            )
+            return web.json_response(
+                {
+                    "error": "blocked_by_shadow_mode",
+                    "message": (
+                        f"Event '{event_type}' is blocked while ChaiRunner is in "
+                        f"'{opts.get('mode', 'shadow')}' mode."
+                    ),
+                    "event_type": event_type,
+                    "allowed_events": allowlist,
+                },
+                status=403,
+            )
+
+        raw = await request.read()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        return await self._proxy_rest("POST", f"/events/{event_type}", json_body=body)
 
     async def ws_listener_loop(self) -> None:
         assert self._session is not None
