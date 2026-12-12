@@ -1,5 +1,5 @@
 name: "ChaiRunner"
-version: "0.2.0"
+version: "0.2.1"
 slug: "chairunner"
 description: "Guarded Home Assistant REST/WebSocket to AI CLI bridge (Antigravity, Claude Code, OpenCode, or custom)"
 url: "https://github.com/cputoaster/chairunner"

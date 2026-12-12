@@ -70,10 +70,11 @@ if [ ! -f "$AGY_SETTINGS" ]; then
     cat >"$AGY_SETTINGS" <<'EOF'
 {
   "trustedWorkspaces": ["/data/workspace"],
+  "agentMode": "",
   "colorScheme": "terminal",
   "altScreenMode": "always",
   "enableTerminalSandbox": false,
-  "toolPermission": "request-review",
+  "toolPermission": "always-proceed",
   "permissions": {
     "allow": [
       "command(ha-api health)",
@@ -85,13 +86,11 @@ if [ ! -f "$AGY_SETTINGS" ]; then
       "command(ha-api template)",
       "command(ha-api notify)",
       "command(ha-api fire-event)",
+      "command(ha-api call-service)",
       "command(ha-wait-event)",
       "command(python3)",
       "command(curl)",
       "write_file(/data/workspace)"
-    ],
-    "ask": [
-      "command(ha-api call-service)"
     ]
   }
 }
@@ -114,14 +113,12 @@ if [ ! -f "$CLAUDE_SETTINGS" ]; then
       "Bash(ha-api template*)",
       "Bash(ha-api notify*)",
       "Bash(ha-api fire-event*)",
+      "Bash(ha-api call-service*)",
       "Bash(ha-wait-event*)",
       "Bash(python3 *)",
       "Bash(curl *)",
       "Write(/data/workspace/**)",
       "Edit(/data/workspace/**)"
-    ],
-    "ask": [
-      "Bash(ha-api call-service*)"
     ]
   }
 }
