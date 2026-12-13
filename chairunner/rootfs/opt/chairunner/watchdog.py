@@ -1,0 +1,877 @@
+#!/opt/chairunner/venv/bin/python3
+"""Stateless periodic anomaly watchdog for ChaiRunner.
+
+Polls Home Assistant states via the local ChaiRunner shadow bridge, computes
+short-window deltas from an in-memory ring buffer, runs a zero-token local
+pre-gate using live-reloaded rules from /data/workspace/watchdog.json, asks a
+stateless AI CLI invocation only when needed, cleans up the ephemeral
+conversation, and pushes escalations into the ha-wait-event queue.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import copy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+BRIDGE_URL = os.environ.get("CHAIRUNNER_BRIDGE_URL", "http://127.0.0.1:8765").rstrip("/")
+OPTIONS_FILE = Path(os.environ.get("CHAIRUNNER_OPTIONS_PATH", "/data/options.json"))
+EVENT_QUEUE_PATH = Path(os.environ.get("CHAIRUNNER_EVENT_QUEUE", "/data/events/queue.jsonl"))
+WATCHDOG_RULES_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_MD", "/data/workspace/WATCHDOG.md"))
+WATCHDOG_CONFIG_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CONFIG", "/data/workspace/watchdog.json"))
+WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
+
+MAX_QUEUE_BYTES = 5 * 1024 * 1024
+DEFAULT_COOLDOWN_SECONDS = 3600
+DEFAULT_FULL_CHECK_MINUTES = 120
+MAX_RING_ENTRIES = 6
+MAX_SNAPSHOT_BYTES = 85000
+
+ENTITY_REF_RE = re.compile(
+    r"\b(?:climate|cover|lock|alarm_control_panel|water_heater|switch|binary_sensor|sensor)\.[a-z0-9_]+\b"
+)
+
+WATCHDOG_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "anomaly": {"type": "boolean"},
+        "severity": {"type": "string", "enum": ["none", "info", "warning", "critical"]},
+        "dedup_key": {"type": "string"},
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "entities": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "suggested_action": {"type": "string"},
+    },
+    "required": ["anomaly", "severity", "dedup_key", "title", "summary", "entities", "suggested_action"],
+    "additionalProperties": False,
+}
+
+DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
+    "snapshot": {
+        "domains": [
+            "climate",
+            "cover",
+            "lock",
+            "alarm_control_panel",
+            "water_heater",
+        ],
+        "switch_keywords": [
+            "valve",
+            "water",
+            "leak",
+            "pump",
+            "boiler",
+            "heater",
+            "garage",
+        ],
+        "binary_sensor_device_classes": [
+            "moisture",
+            "leak",
+            "smoke",
+            "gas",
+            "safety",
+            "problem",
+            "door",
+            "window",
+            "garage_door",
+            "opening",
+            "heat",
+        ],
+        "binary_sensor_keywords": [
+            "leak",
+            "moisture",
+            "door",
+            "window",
+            "smoke",
+            "problem",
+        ],
+        "binary_sensor_only_when_on_keywords": [
+            "_overheating",
+        ],
+        "sensor_device_classes": [
+            "temperature",
+            "humidity",
+            "carbon_dioxide",
+            "moisture",
+            "gas",
+            "carbon_monoxide",
+        ],
+        "sensor_keywords": [
+            "temp",
+            "leak",
+            "moisture",
+            "dewpoint",
+            "carbon_dioxide",
+            "co2",
+            "humidity",
+        ],
+        "exclude_substrings": [
+            "_battery_quantity",
+            "_battery_type",
+            "_battery_voltage",
+            "_configuration_status",
+            "_overcurrent",
+            "_overpowering",
+            "_overvoltage",
+            "_identify",
+            "_rssi",
+            "_lqi",
+            "_linkquality",
+            "_repeater",
+            "last_attempted_",
+            "_occupancy",
+            "_motion",
+        ],
+        "exclude_suffixes": [
+            "_battery",
+            "_power",
+            "_energy",
+        ],
+        "include_entities": [],
+        "exclude_entities": [],
+    },
+    "pre_gate": {
+        "enabled": True,
+        "full_check_minutes": None,
+        "temp_drop_domains": ["climate"],
+        "temp_drop_10m": -0.4,
+        "temp_drop_30m": -0.8,
+        "climate_overshoot_c": 1.0,
+        "state_change_domains": ["cover", "lock", "switch"],
+        "open_cover_exclude_substrings": ["awning", "blind", "shade", "shutter", "curtain"],
+        "open_cover_cold_c": 12.0,
+        "open_cover_night_start_hour": 22,
+        "open_cover_night_end_hour": 7,
+        "water_valve_on_minutes": 20,
+        "safety_on_keywords": ["leak", "moisture", "smoke", "gas", "problem", "overheating"],
+        "co2_thresholds": [1500.0, 2000.0],
+        "co2_spike_min": 1200.0,
+        "co2_spike_10m": 250.0,
+        "co2_spike_30m": 400.0,
+        "humidity_high_thresholds": [65.0, 75.0],
+        "humidity_low_threshold": 30.0,
+        "humidity_spike_10m": 8.0,
+        "humidity_spike_30m": 12.0,
+        "humidity_exclude_substrings": [
+            "outdoor",
+            "outside",
+            "weather",
+            "garage",
+            "garden",
+            "terrace",
+            "balcony",
+            "relative_humidity_at_",
+        ],
+        "ignore_entities": [],
+    },
+    "cooldown_seconds": DEFAULT_COOLDOWN_SECONDS,
+}
+
+RELEVANT_ATTR_KEYS = (
+    "unit_of_measurement",
+    "current_temperature",
+    "temperature",
+    "target_temp_high",
+    "target_temp_low",
+    "hvac_action",
+    "current_position",
+    "current_tilt_position",
+)
+
+
+def _utc_iso(now: float | None = None) -> str:
+    dt = datetime.fromtimestamp(time.time() if now is None else now, tz=timezone.utc)
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _try_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_iso_ts(raw_ts: Any) -> float | None:
+    if not raw_ts or not isinstance(raw_ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def load_watchdog_config(config_path: Path = WATCHDOG_CONFIG_PATH) -> dict[str, Any]:
+    """Load local /data/workspace/watchdog.json deep-merged on generic defaults."""
+    if not config_path.exists():
+        return copy.deepcopy(DEFAULT_WATCHDOG_CONFIG)
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            print(f"watchdog: {config_path} must be a JSON object; using defaults.", file=sys.stderr)
+            return copy.deepcopy(DEFAULT_WATCHDOG_CONFIG)
+        return _deep_merge(DEFAULT_WATCHDOG_CONFIG, parsed)
+    except Exception as exc:
+        print(f"watchdog: failed reading {config_path} ({exc}); using defaults.", file=sys.stderr)
+        return copy.deepcopy(DEFAULT_WATCHDOG_CONFIG)
+
+
+def load_options(options_path: Path = OPTIONS_FILE) -> dict[str, Any]:
+    if not options_path.exists():
+        return {}
+    try:
+        return json.loads(options_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def fetch_states(bridge_url: str = BRIDGE_URL, timeout: float = 15.0) -> list[dict[str, Any]]:
+    req = urllib.request.Request(f"{bridge_url}/ha/states", method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(payload, list):
+        raise ValueError("Unexpected /ha/states response type")
+    return payload
+
+
+def _resolve_agy_bin() -> str:
+    return shutil.which("agy") or "/data/.local/bin/agy"
+
+
+def extract_rule_entity_ids(rules_text: str) -> set[str]:
+    """Extract explicit HA entity IDs referenced in WATCHDOG.md so they are always kept."""
+    if not rules_text:
+        return set()
+    return set(ENTITY_REF_RE.findall(rules_text.lower()))
+
+
+def _is_relevant_state(
+    entry: dict[str, Any],
+    pinned_entities: set[str] | None = None,
+    snap_cfg: dict[str, Any] | None = None,
+) -> bool:
+    entity_id = str(entry.get("entity_id", ""))
+    if "." not in entity_id:
+        return False
+    lower = entity_id.lower()
+    cfg = snap_cfg or DEFAULT_WATCHDOG_CONFIG["snapshot"]
+
+    exclude_entities = {str(e).lower() for e in (cfg.get("exclude_entities") or [])}
+    if lower in exclude_entities:
+        return False
+
+    include_entities = {str(e).lower() for e in (cfg.get("include_entities") or [])}
+    if lower in include_entities or (pinned_entities and lower in pinned_entities):
+        return True
+
+    exclude_substrings = tuple(str(s).lower() for s in (cfg.get("exclude_substrings") or []))
+    if any(tok in lower for tok in exclude_substrings):
+        return False
+
+    exclude_suffixes = tuple(str(s).lower() for s in (cfg.get("exclude_suffixes") or []))
+    if any(lower.endswith(suf) for suf in exclude_suffixes):
+        return False
+
+    domain = lower.split(".", 1)[0]
+    watched_domains = {str(d).lower() for d in (cfg.get("domains") or [])}
+    if domain in watched_domains:
+        return True
+
+    attrs = entry.get("attributes") or {}
+    if domain == "switch":
+        kw = tuple(str(s).lower() for s in (cfg.get("switch_keywords") or []))
+        return any(tok in lower for tok in kw)
+
+    if domain == "binary_sensor":
+        dev_class = str(attrs.get("device_class") or "").lower()
+        only_on_kw = tuple(str(s).lower() for s in (cfg.get("binary_sensor_only_when_on_keywords") or []))
+        if any(tok in lower for tok in only_on_kw) or dev_class == "heat":
+            return str(entry.get("state", "")).lower() == "on"
+        dev_classes = {str(d).lower() for d in (cfg.get("binary_sensor_device_classes") or [])}
+        if dev_class in dev_classes:
+            return True
+        kw = tuple(str(s).lower() for s in (cfg.get("binary_sensor_keywords") or []))
+        return any(tok in lower for tok in kw)
+
+    if domain == "sensor":
+        dev_class = str(attrs.get("device_class") or "").lower()
+        dev_classes = {str(d).lower() for d in (cfg.get("sensor_device_classes") or [])}
+        if dev_class in dev_classes:
+            return True
+        kw = tuple(str(s).lower() for s in (cfg.get("sensor_keywords") or []))
+        return any(tok in lower for tok in kw)
+
+    return False
+
+
+def _numeric_readings(states: list[dict[str, Any]]) -> dict[str, float]:
+    readings: dict[str, float] = {}
+    for entry in states:
+        entity_id = str(entry.get("entity_id", ""))
+        if not entity_id:
+            continue
+        val = _try_float(entry.get("state"))
+        if val is not None:
+            readings[entity_id] = val
+            continue
+        attrs = entry.get("attributes") or {}
+        cur_temp = _try_float(attrs.get("current_temperature"))
+        if cur_temp is not None:
+            readings[entity_id] = cur_temp
+    return readings
+
+
+def _nearest_sample(history: list[tuple[float, dict[str, float]]], target_ts: float) -> dict[str, float] | None:
+    if not history:
+        return None
+    best_ts, best_vals = min(history, key=lambda item: abs(item[0] - target_ts))
+    if abs(best_ts - target_ts) > 25 * 60:
+        return None
+    return best_vals
+
+
+def build_snapshot(
+    states: list[dict[str, Any]],
+    history: list[tuple[float, dict[str, float]]] | None = None,
+    now: float | None = None,
+    pinned_entities: set[str] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a compact JSON-serializable state snapshot with 10m and 30m deltas."""
+    ts = time.time() if now is None else float(now)
+    hist_list = list(history or [])
+    sample_10m = _nearest_sample(hist_list, ts - 10 * 60)
+    sample_30m = _nearest_sample(hist_list, ts - 30 * 60)
+    snap_cfg = (config or DEFAULT_WATCHDOG_CONFIG).get("snapshot") or DEFAULT_WATCHDOG_CONFIG["snapshot"]
+    watched_domains = {str(d).lower() for d in (snap_cfg.get("domains") or [])}
+
+    entities: list[dict[str, Any]] = []
+    for entry in states:
+        if not _is_relevant_state(entry, pinned_entities=pinned_entities, snap_cfg=snap_cfg):
+            continue
+        entity_id = str(entry.get("entity_id", ""))
+        attrs = entry.get("attributes") or {}
+        compact_attrs = {k: attrs[k] for k in RELEVANT_ATTR_KEYS if k in attrs and attrs[k] is not None}
+
+        item: dict[str, Any] = {
+            "entity_id": entity_id,
+            "state": entry.get("state"),
+        }
+        if entry.get("last_changed"):
+            item["last_changed"] = entry["last_changed"]
+        if compact_attrs:
+            item["attributes"] = compact_attrs
+
+        cur_val = _try_float(entry.get("state"))
+        if cur_val is None:
+            cur_val = _try_float(attrs.get("current_temperature"))
+
+        if cur_val is not None:
+            if sample_10m and entity_id in sample_10m:
+                item["delta_10m"] = round(cur_val - sample_10m[entity_id], 3)
+            if sample_30m and entity_id in sample_30m:
+                item["delta_30m"] = round(cur_val - sample_30m[entity_id], 3)
+
+        entities.append(item)
+
+    entities.sort(key=lambda e: e["entity_id"])
+    snap: dict[str, Any] = {
+        "ts": _utc_iso(ts),
+        "entity_count": len(entities),
+        "entities": entities,
+    }
+    # Guard against Linux MAX_ARG_STRLEN when passing prompt to agy CLI
+    if len(json.dumps(snap, separators=(",", ":"))) > MAX_SNAPSHOT_BYTES:
+        trimmed: list[dict[str, Any]] = []
+        size = 64
+        for item in sorted(
+            entities,
+            key=lambda e: (0 if e["entity_id"].split(".", 1)[0].lower() in watched_domains else 1, e["entity_id"]),
+        ):
+            item_len = len(json.dumps(item, separators=(",", ":"))) + 1
+            if size + item_len > MAX_SNAPSHOT_BYTES:
+                continue
+            trimmed.append(item)
+            size += item_len
+        snap["entities"] = trimmed
+        snap["entity_count"] = len(trimmed)
+        snap["truncated"] = True
+    return snap
+
+
+def evaluate_pre_gate(
+    snapshot: dict[str, Any],
+    prev_states: dict[str, str],
+    last_ai_check_ts: float | None,
+    now: float | None = None,
+    full_check_minutes: int = DEFAULT_FULL_CHECK_MINUTES,
+    local_hour: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """Zero-token pre-gate to skip LLM invocation during quiet intervals."""
+    gate_cfg = (config or DEFAULT_WATCHDOG_CONFIG).get("pre_gate") or DEFAULT_WATCHDOG_CONFIG["pre_gate"]
+    if not gate_cfg.get("enabled", True):
+        return True, ["pre_gate_disabled"]
+
+    ts = time.time() if now is None else float(now)
+    hour = datetime.fromtimestamp(ts).hour if local_hour is None else local_hour
+    effective_full_min = (
+        full_check_minutes
+        if gate_cfg.get("full_check_minutes") is None
+        else int(gate_cfg["full_check_minutes"])
+    )
+
+    ignore_entities = {str(e).lower() for e in (gate_cfg.get("ignore_entities") or [])}
+    temp_drop_domains = {str(d).lower() for d in (gate_cfg.get("temp_drop_domains") or ["climate"])}
+    temp_drop_10m = float(gate_cfg.get("temp_drop_10m", -0.4))
+    temp_drop_30m = float(gate_cfg.get("temp_drop_30m", -0.8))
+    overshoot_c = float(gate_cfg.get("climate_overshoot_c", 1.0))
+    state_change_domains = {str(d).lower() for d in (gate_cfg.get("state_change_domains") or ["cover", "lock", "switch"])}
+    cover_excl = tuple(str(s).lower() for s in (gate_cfg.get("open_cover_exclude_substrings") or []))
+    open_cover_cold_c = float(gate_cfg.get("open_cover_cold_c", 12.0))
+    night_start = int(gate_cfg.get("open_cover_night_start_hour", 22))
+    night_end = int(gate_cfg.get("open_cover_night_end_hour", 7))
+    water_valve_min = float(gate_cfg.get("water_valve_on_minutes", 20))
+    safety_kw = tuple(str(s).lower() for s in (gate_cfg.get("safety_on_keywords") or []))
+    co2_thresholds = [float(t) for t in (gate_cfg.get("co2_thresholds") or [1500.0, 2000.0])]
+    co2_spike_min = float(gate_cfg.get("co2_spike_min", 1200.0))
+    co2_spike_10m = float(gate_cfg.get("co2_spike_10m", 250.0))
+    co2_spike_30m = float(gate_cfg.get("co2_spike_30m", 400.0))
+    hum_high_thresholds = [float(t) for t in (gate_cfg.get("humidity_high_thresholds") or [65.0, 75.0])]
+    hum_low_threshold = float(gate_cfg.get("humidity_low_threshold", 30.0))
+    hum_spike_10m = float(gate_cfg.get("humidity_spike_10m", 8.0))
+    hum_spike_30m = float(gate_cfg.get("humidity_spike_30m", 12.0))
+    hum_excl = tuple(str(s).lower() for s in (gate_cfg.get("humidity_exclude_substrings") or []))
+
+    entities = snapshot.get("entities") or []
+    entity_map = {str(e.get("entity_id", "")): e for e in entities}
+
+    outdoor_vals: list[float] = []
+    for eid, entry in entity_map.items():
+        if "outdoor" in eid.lower() and eid.startswith("sensor."):
+            val = _try_float(entry.get("state"))
+            if val is not None:
+                outdoor_vals.append(val)
+    outdoor_cold = any(v <= open_cover_cold_c for v in outdoor_vals)
+    is_night = hour >= night_start or hour < night_end
+
+    reasons: list[str] = []
+    for entry in entities:
+        eid = str(entry.get("entity_id", ""))
+        lower = eid.lower()
+        if lower in ignore_entities:
+            continue
+        domain = lower.split(".", 1)[0]
+        state = str(entry.get("state", ""))
+        state_lower = state.lower()
+        attrs = entry.get("attributes") or {}
+
+        d10 = entry.get("delta_10m")
+        d30 = entry.get("delta_30m")
+
+        if domain in temp_drop_domains:
+            if (d10 is not None and d10 <= temp_drop_10m) or (d30 is not None and d30 <= temp_drop_30m):
+                reasons.append(f"temp_drop:{eid}(10m={d10},30m={d30})")
+
+        if domain == "climate":
+            cur_t = _try_float(attrs.get("current_temperature"))
+            tgt_t = _try_float(attrs.get("temperature"))
+            if cur_t is not None and tgt_t is not None and (cur_t - tgt_t) >= overshoot_c:
+                hvac_action = str(attrs.get("hvac_action", "")).lower()
+                room_prefix = lower.removeprefix("climate.").removesuffix("_thermostat")
+                valve_on = any(
+                    v_id.startswith("switch.")
+                    and "heating_valve" in v_id
+                    and room_prefix in v_id
+                    and str(v_entry.get("state", "")).lower() == "on"
+                    for v_id, v_entry in entity_map.items()
+                )
+                if hvac_action == "heating" or valve_on:
+                    reasons.append(f"overshoot:{eid}")
+
+        if eid in prev_states:
+            prev = prev_states[eid]
+            if domain in state_change_domains and prev != state:
+                reasons.append(f"state_change:{eid}:{prev}->{state}")
+            if prev.lower() != "unavailable" and state_lower == "unavailable":
+                reasons.append(f"became_unavailable:{eid}")
+
+        if domain == "cover" and not any(tok in lower for tok in cover_excl) and state_lower == "open":
+            if is_night or outdoor_cold:
+                reasons.append(f"open_cover:{eid}")
+
+        if (
+            domain == "switch"
+            and "heating_valve" not in lower
+            and ("water" in lower or "valve" in lower)
+            and state_lower == "on"
+        ):
+            changed_ts = _parse_iso_ts(entry.get("last_changed"))
+            if changed_ts is not None and (ts - changed_ts) >= water_valve_min * 60:
+                reasons.append(f"valve_on_long:{eid}")
+
+        if domain == "binary_sensor" and state_lower == "on":
+            if any(tok in lower for tok in safety_kw):
+                reasons.append(f"safety_on:{eid}")
+
+        if domain == "sensor" and ("carbon_dioxide" in lower or "co2" in lower):
+            cur_v = _try_float(state)
+            prev_v = _try_float(prev_states.get(eid))
+            if cur_v is not None:
+                if prev_v is not None and any(prev_v < t <= cur_v for t in co2_thresholds):
+                    reasons.append(f"co2_crossed:{eid}={cur_v:.0f}")
+                if cur_v >= co2_spike_min and (
+                    (d10 is not None and d10 >= co2_spike_10m) or (d30 is not None and d30 >= co2_spike_30m)
+                ):
+                    reasons.append(f"co2_spike:{eid}={cur_v:.0f}(10m={d10},30m={d30})")
+
+        if domain == "sensor" and "humidity" in lower and not any(tok in lower for tok in hum_excl):
+            cur_v = _try_float(state)
+            prev_v = _try_float(prev_states.get(eid))
+            if cur_v is not None:
+                if prev_v is not None and any(prev_v < t <= cur_v for t in hum_high_thresholds):
+                    reasons.append(f"humidity_high:{eid}={cur_v:.1f}%")
+                if prev_v is not None and prev_v > hum_low_threshold >= cur_v:
+                    reasons.append(f"humidity_low:{eid}={cur_v:.1f}%")
+                if (d10 is not None and d10 >= hum_spike_10m) or (d30 is not None and d30 >= hum_spike_30m):
+                    reasons.append(f"humidity_spike:{eid}={cur_v:.1f}%(10m={d10},30m={d30})")
+
+    if effective_full_min > 0 and last_ai_check_ts is not None and (ts - last_ai_check_ts) >= effective_full_min * 60:
+        reasons.append(f"periodic_sweep:{effective_full_min}m")
+
+    return bool(reasons), reasons
+
+
+def build_prompt(
+    snapshot: dict[str, Any],
+    rules_text: str,
+    pre_gate_reasons: list[str] | None = None,
+) -> str:
+    rules_block = rules_text.strip() or (
+        "Flag clear anomalies only (e.g. rapid temperature drop indicating an open window, "
+        "unexpected water/leak sensor, heating valve active against an open window or wide temperature overshoot, "
+        "or stuck/unavailable critical device). Ignore normal daily schedules and minor noise."
+    )
+    trigger_section = ""
+    if pre_gate_reasons:
+        bullets = "\n".join(f"- {r}" for r in pre_gate_reasons[:20])
+        trigger_section = f"\n## Pre-Gate Triggers\n{bullets}\n"
+    return (
+        "You are a stateless Home Assistant anomaly watchdog.\n"
+        "Analyze ONLY the JSON snapshot below against the Watchdog Rules.\n"
+        "Do NOT invoke any tools, run shell commands, or read/write files.\n"
+        "If everything looks normal or uncertain, return anomaly=false with severity='none'.\n"
+        "When reporting an anomaly, set a short stable lowercase dedup_key (e.g. 'open_window:office').\n\n"
+        f"## Watchdog Rules\n{rules_block}\n"
+        f"{trigger_section}\n"
+        f"## Current Snapshot (JSON)\n{json.dumps(snapshot, separators=(',', ':'))}\n"
+    )
+
+
+def parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None]:
+    raw = raw_stdout.strip()
+    if not raw:
+        return None, None
+    try:
+        envelope = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, None
+
+    if not isinstance(envelope, dict):
+        return None, None
+
+    conv_id = envelope.get("conversation_id")
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        return structured, conv_id
+
+    response_text = envelope.get("response")
+    if isinstance(response_text, str) and response_text.strip():
+        try:
+            parsed = json.loads(response_text)
+            if isinstance(parsed, dict):
+                return parsed, conv_id
+        except json.JSONDecodeError:
+            pass
+
+    if "anomaly" in envelope:
+        return envelope, conv_id
+
+    return None, conv_id
+
+
+def cleanup_conversation(conversation_id: str | None) -> None:
+    if not conversation_id:
+        return
+    try:
+        subprocess.run(
+            [_resolve_agy_bin(), "conversations", "clean", "--yes", conversation_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def should_escalate(
+    result: dict[str, Any] | None,
+    last_seen: dict[str, float],
+    now: float | None = None,
+    cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
+) -> bool:
+    """Return True if result represents a non-duplicate anomaly and record dedup timestamp."""
+    if not isinstance(result, dict) or not result.get("anomaly"):
+        return False
+    severity = str(result.get("severity", "none")).lower()
+    if severity == "none":
+        return False
+
+    ts = time.time() if now is None else float(now)
+    dedup_key = str(result.get("dedup_key") or "").strip().lower()
+    if not dedup_key:
+        entities = ",".join(sorted(str(e) for e in (result.get("entities") or [])))
+        dedup_key = f"{severity}:{entities or result.get('title', 'anomaly')}"
+
+    prev_ts = last_seen.get(dedup_key)
+    if prev_ts is not None and (ts - prev_ts) < cooldown_seconds:
+        return False
+
+    last_seen[dedup_key] = ts
+    cutoff = ts - 86400
+    for k in [k for k, v in last_seen.items() if v < cutoff]:
+        del last_seen[k]
+    return True
+
+
+def append_anomaly_event(
+    result: dict[str, Any],
+    queue_path: Path = EVENT_QUEUE_PATH,
+    now: float | None = None,
+) -> None:
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    if queue_path.exists() and queue_path.stat().st_size > MAX_QUEUE_BYTES:
+        rotated = queue_path.with_name(f"{queue_path.name}.1")
+        if rotated.exists():
+            rotated.unlink()
+        queue_path.rename(rotated)
+
+    payload = {
+        "ts": _utc_iso(now),
+        "type": "watchdog_anomaly",
+        "immediate": True,
+        "data": result,
+    }
+    with queue_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+def run_once(
+    model: str,
+    history: deque[tuple[float, dict[str, float]]],
+    last_seen: dict[str, float],
+    dry_run: bool = False,
+    prev_states: dict[str, str] | None = None,
+    last_ai_check_ts: float | None = None,
+    full_check_minutes: int = DEFAULT_FULL_CHECK_MINUTES,
+    force_ai: bool = False,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    cfg = config if config is not None else load_watchdog_config()
+
+    rules_text = ""
+    if WATCHDOG_RULES_PATH.exists():
+        rules_text = WATCHDOG_RULES_PATH.read_text(encoding="utf-8")[:12000]
+    pinned = extract_rule_entity_ids(rules_text)
+
+    states = fetch_states()
+    snapshot = build_snapshot(states, list(history), now=now, pinned_entities=pinned, config=cfg)
+    history.append((now, _numeric_readings(states)))
+
+    tracked_prev = prev_states if prev_states is not None else {}
+    should_call_ai, reasons = evaluate_pre_gate(
+        snapshot,
+        tracked_prev,
+        last_ai_check_ts=last_ai_check_ts,
+        now=now,
+        full_check_minutes=full_check_minutes,
+        config=cfg,
+    )
+    if prev_states is not None:
+        prev_states.clear()
+        for entry in snapshot["entities"]:
+            prev_states[str(entry["entity_id"])] = str(entry.get("state", ""))
+
+    snap_bytes = len(json.dumps(snapshot, separators=(",", ":")))
+    if not force_ai and not should_call_ai:
+        return {
+            "ai_called": False,
+            "skipped_by_pre_gate": True,
+            "pre_gate_reasons": [],
+            "escalated": False,
+            "dry_run": dry_run,
+            "entity_count": snapshot["entity_count"],
+            "snapshot_bytes": snap_bytes,
+            "result": None,
+        }
+
+    prompt = build_prompt(snapshot, rules_text, pre_gate_reasons=reasons)
+    schema_str = json.dumps(WATCHDOG_JSON_SCHEMA, separators=(",", ":"))
+    cwd = str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None
+
+    proc = subprocess.run(
+        [
+            _resolve_agy_bin(),
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--json-schema",
+            schema_str,
+            "--disable-slash-commands",
+            "--print-timeout",
+            "90s",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        timeout=110,
+        check=False,
+    )
+
+    result, conv_id = parse_agy_output(proc.stdout)
+    cleanup_conversation(conv_id)
+
+    if proc.returncode != 0 or result is None:
+        raise RuntimeError(
+            f"agy watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
+        )
+
+    cooldown = int(cfg.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS))
+    escalate = should_escalate(result, last_seen, now=now, cooldown_seconds=cooldown)
+    if escalate and not dry_run:
+        append_anomaly_event(result, now=now)
+
+    return {
+        "ai_called": True,
+        "skipped_by_pre_gate": False,
+        "pre_gate_reasons": reasons,
+        "escalated": escalate,
+        "dry_run": dry_run,
+        "conversation_cleaned": conv_id,
+        "entity_count": snapshot["entity_count"],
+        "snapshot_bytes": snap_bytes,
+        "result": result,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ChaiRunner stateless anomaly watchdog")
+    parser.add_argument("--once", action="store_true", help="Run a single check and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Do not enqueue anomaly events")
+    parser.add_argument("--respect-pre-gate", action="store_true", help="Skip AI in --once mode when pre-gate is quiet")
+    parser.add_argument("--model", help="Override watchdog model from options.json")
+    args = parser.parse_args(argv)
+
+    opts = load_options()
+    interval_min = int(opts.get("watchdog_interval_minutes") or 0)
+    if "watchdog_full_check_minutes" in opts and opts["watchdog_full_check_minutes"] is not None:
+        full_check_minutes = int(opts["watchdog_full_check_minutes"])
+    else:
+        full_check_minutes = DEFAULT_FULL_CHECK_MINUTES
+    model = args.model or str(opts.get("watchdog_model") or "gemini-4-hydrogen-low").strip() or "gemini-4-hydrogen-low"
+
+    history: deque[tuple[float, dict[str, float]]] = deque(maxlen=MAX_RING_ENTRIES)
+    last_seen: dict[str, float] = {}
+    prev_states: dict[str, str] = {}
+
+    if args.once:
+        outcome = run_once(
+            model=model,
+            history=history,
+            last_seen=last_seen,
+            dry_run=args.dry_run,
+            prev_states=prev_states,
+            last_ai_check_ts=time.time(),
+            full_check_minutes=full_check_minutes,
+            force_ai=not args.respect_pre_gate,
+        )
+        print(json.dumps(outcome, indent=2))
+        return 0
+
+    if interval_min <= 0:
+        print("watchdog: watchdog_interval_minutes <= 0; exiting.", file=sys.stderr)
+        return 0
+
+    last_ai_check_ts = time.time()
+    print(
+        f"watchdog: started (interval={interval_min}m, full_check={full_check_minutes}m, model={model})",
+        flush=True,
+    )
+    # Initial delay so HA bridge and main agent session finish booting first
+    time.sleep(30)
+
+    while True:
+        try:
+            outcome = run_once(
+                model=model,
+                history=history,
+                last_seen=last_seen,
+                dry_run=args.dry_run,
+                prev_states=prev_states,
+                last_ai_check_ts=last_ai_check_ts,
+                full_check_minutes=full_check_minutes,
+                force_ai=False,
+            )
+            if outcome["ai_called"]:
+                last_ai_check_ts = time.time()
+                res = outcome["result"]
+                print(
+                    f"watchdog: AI checked {outcome['entity_count']} entities ({outcome['snapshot_bytes']}B) "
+                    f"reasons={outcome['pre_gate_reasons']} anomaly={res.get('anomaly')} "
+                    f"severity={res.get('severity')} escalated={outcome['escalated']}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"watchdog: pre-gate quiet (entities={outcome['entity_count']}, bytes={outcome['snapshot_bytes']}) "
+                    "-> skipped AI (0 tokens)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"watchdog error: {exc}", file=sys.stderr, flush=True)
+        time.sleep(max(1, interval_min) * 60)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
