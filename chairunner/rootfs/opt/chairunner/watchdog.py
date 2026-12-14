@@ -341,6 +341,9 @@ def build_cli_command(profile: str, prompt: str, model: str, schema_str: str) ->
             "--no-session-persistence",
             "--disable-slash-commands",
             "--strict-mcp-config",
+            # no tools anyway; keep the interactive session's settings (hooks, ask rules) out of it
+            "--setting-sources",
+            "project,local",
         ]
     return [
         _resolve_agy_bin(),

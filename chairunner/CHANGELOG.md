@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] - 2026-12-14
+
+### Fixed
+- **Alerts and device control refused in one-shot runs:** runs used the same Claude Code user settings as the interactive terminal session. Switching that session to auto mode rewrote them with an "ask" rule for `ha-api call-service`; a one-shot run cannot answer, so phone notifications and allowed device control were refused. Runs and watchdog checks now ignore user settings (`--setting-sources project,local`) and runs load ChaiRunner's own allowlist (`/opt/chairunner/oneshot-settings.json`). The bridge's shadow mode remains the guard for Home Assistant changes.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

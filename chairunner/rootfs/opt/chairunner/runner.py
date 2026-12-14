@@ -590,6 +590,15 @@ def resolve_model(choice: str | None, profile: str, opts: dict[str, Any]) -> str
     return defaults.get(choice, choice) if choice in defaults else choice
 
 
+# One-shot runs cannot answer "ask" prompts, so they must not inherit the interactive session's user settings
+# (switching that session to auto mode, for example, rewrites them with "ask" rules, which a one-shot run
+# treats as "deny"). They load only the workspace's project settings plus ChaiRunner's own fixed allowlist;
+# what may actually change in Home Assistant is still decided by the bridge (shadow mode, allowed domains
+# and entities).
+ONESHOT_SETTINGS_FILE = os.environ.get("CHAIRUNNER_ONESHOT_SETTINGS", "/opt/chairunner/oneshot-settings.json")
+ONESHOT_SETTINGS_ARGS = ["--setting-sources", "project,local", "--settings", ONESHOT_SETTINGS_FILE]
+
+
 def build_agent_command(profile: str, prompt: str, model: str | None, timeout_s: int) -> list[str] | None:
     if profile == "claude_code":
         # stream-json: the run's full course (text, tool calls, tool output) for the Activity panel
@@ -598,6 +607,7 @@ def build_agent_command(profile: str, prompt: str, model: str | None, timeout_s:
         # --no-session-persistence: runs stay out of the interactive session's history and /resume list
         # (each run's prompt and result are kept in /data/runner/runs instead)
         cmd += ["--strict-mcp-config", "--no-session-persistence"]
+        cmd += ONESHOT_SETTINGS_ARGS
     elif profile == "antigravity":
         cmd = [shutil.which("agy") or "/data/.local/bin/agy", "-p", prompt, "--output-format", "json"]
         cmd += ["--print-timeout", f"{timeout_s}s"]

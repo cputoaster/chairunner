@@ -515,6 +515,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("--no-session-persistence", cmd)
         self.assertEqual(cmd[cmd.index("--tools") + 1], "")
         self.assertNotIn("--print-timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "project,local")
         cmd = watchdog.build_cli_command("antigravity", "PROMPT", "m", "{}")
         self.assertTrue(cmd[0].endswith("agy"))
         self.assertIn("--print-timeout", cmd)
@@ -1199,6 +1200,18 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(runner.resolve_model("opus", "claude_code", opts), "opus")
         self.assertEqual(runner.resolve_model("plan", "antigravity", opts), "gemini-pro-orchestrator-neon")
         self.assertEqual(runner.resolve_model("light", "antigravity", opts), "gemini-4-hydrogen-low")
+
+    def test_runner_oneshot_ignores_interactive_user_settings(self):
+        cmd = runner.build_agent_command("claude_code", "PROMPT", "sonnet", 600)
+        # user settings (where the interactive session keeps its ask rules) are not loaded
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "project,local")
+        settings_path = Path(cmd[cmd.index("--settings") + 1])
+        self.assertEqual(settings_path.name, "oneshot-settings.json")
+        shipped = SCRIPTS_DIR / "oneshot-settings.json"
+        perms = json.loads(shipped.read_text(encoding="utf-8"))["permissions"]
+        self.assertIn("Bash", perms["allow"])
+        self.assertNotIn("ask", perms)
+        self.assertNotIn("--setting-sources", runner.build_agent_command("antigravity", "PROMPT", None, 600))
 
     def test_runner_step_runs_jobs_and_events(self):
         from datetime import datetime as dt
