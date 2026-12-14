@@ -4,6 +4,15 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.3] - 2026-12-14
+
+### Added
+- **Watchdog `heating_stalled` / `cooling_stalled` trigger:** a room that is being heated (cooled) but is still `stalled_offset_c` (3 °C) from its target and has not moved more than `stalled_max_progress_30m` (0.1 °C) toward it in 30 min, e.g. a window left open after the sharp drop is over.
+
+### Fixed
+- **Watchdog state survives restarts:** the 10/30-minute history, latches and dedup state are saved to `/data/watchdog/state.json` and restored (samples up to 40 min old), so a restart no longer blinds the temperature-change triggers for half an hour.
+- **Triggers are not lost when the AI check fails:** one-shot triggers (thresholds, lasting conditions) are re-armed when the CLI call fails (e.g. quota reached), so the next cycle tries again.
+
 ## [0.5.2] - 2026-12-14
 
 ### Added

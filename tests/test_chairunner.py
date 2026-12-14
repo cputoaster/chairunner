@@ -871,6 +871,59 @@ class TestWatchdogModes(unittest.TestCase):
         snap["entities"][0]["state"] = "on"
         self.assertEqual(self._gate(snap, gate_state=state)[1], ["safety_on:binary_sensor.kitchen_leak"])
 
+    def test_heating_stalled_far_below_target(self):
+        def snap(cur, d30, action="heating"):
+            return {"entities": [{
+                "entity_id": "climate.bath_thermostat", "state": "heat",
+                "attributes": {"current_temperature": cur, "temperature": 23.0, "hvac_action": action},
+                "delta_10m": -0.1, "delta_30m": d30}]}
+        state = {}
+        _, reasons = self._gate(snap(16.0, -0.3), gate_state=state)
+        self.assertEqual(reasons, ["heating_stalled:climate.bath_thermostat(now=16.0,target=23.0,30m=-0.3)"])
+        self.assertEqual(self._gate(snap(15.9, -0.3), gate_state=state)[1], [])  # fires once
+        self.assertEqual(self._gate(snap(17.0, 0.6), gate_state=state)[1], [])  # warming again: re-armed
+        self.assertEqual(len(self._gate(snap(16.9, 0.0), gate_state=state)[1]), 1)
+        self.assertEqual(self._gate(snap(21.0, -0.3), gate_state={})[1], [])  # only 2 C below target
+        self.assertEqual(self._gate(snap(16.0, -0.3, "idle"), gate_state={})[1], [])  # not heating
+
+    def test_cooling_stalled(self):
+        s = {"entities": [{
+            "entity_id": "climate.office_thermostat", "state": "cool",
+            "attributes": {"current_temperature": 28.0, "temperature": 24.0, "hvac_action": "cooling"},
+            "delta_10m": 0.0, "delta_30m": 0.2}]}
+        self.assertTrue(any(r.startswith("cooling_stalled:") for r in self._gate(s, gate_state={})[1]))
+
+    def test_watchdog_state_roundtrip_and_age(self):
+        from collections import deque
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+            hist = deque([(1000.0, {"climate.a": 20.0}), (3000.0, {"climate.a": 19.0})], maxlen=6)
+            watchdog.save_watchdog_state(path, hist, {"k": 1.0}, {"cover.x": "closed"}, {"latches": {"a": True}}, 2500.0)
+            data = watchdog.load_watchdog_state(path, now=1000.0 + 41 * 60)
+            self.assertEqual(data["history"], [(3000.0, {"climate.a": 19.0})])  # the 41-min-old sample is dropped
+            self.assertEqual(data["gate_state"], {"latches": {"a": True}})
+            self.assertEqual(watchdog.load_watchdog_state(Path(td) / "missing.json"), {})
+
+    def test_latches_rearmed_when_ai_fails(self):
+        import subprocess as sp
+        states = [{"entity_id": "binary_sensor.kitchen_leak", "state": "on", "attributes": {}}]
+        old_fetch, old_run, old_cwd = watchdog.fetch_states, watchdog.subprocess.run, watchdog.WATCHDOG_CWD
+        tmp = tempfile.TemporaryDirectory()
+        watchdog.WATCHDOG_CWD = Path(tmp.name)
+        watchdog.fetch_states = lambda *a, **k: states
+        watchdog.subprocess.run = lambda *a, **k: sp.CompletedProcess(a, 3, "", "quota reached")
+        gate_state = {}
+        try:
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    watchdog.run_once(model="m", history=watchdog.deque(maxlen=6), last_seen={}, dry_run=True,
+                                      prev_states={}, last_ai_check_ts=0, config=watchdog.DEFAULT_WATCHDOG_CONFIG,
+                                      profile="claude_code", gate_state=gate_state)
+                self.assertEqual(gate_state.get("latches"), {})  # not consumed: the next cycle fires again
+        finally:
+            watchdog.fetch_states, watchdog.subprocess.run, watchdog.WATCHDOG_CWD = old_fetch, old_run, old_cwd
+            tmp.cleanup()
+
     def test_should_escalate_severity_upgrade(self):
         last_seen, last_sev = {}, {}
         warn = {"anomaly": True, "severity": "warning", "dedup_key": "high_co2:bedroom"}

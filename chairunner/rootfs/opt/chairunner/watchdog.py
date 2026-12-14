@@ -33,6 +33,8 @@ WATCHDOG_RULES_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_MD", "/data/works
 WATCHDOG_CONFIG_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CONFIG", "/data/workspace/watchdog.json"))
 WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
 WATCHDOG_CWD = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CWD", "/data/watchdog"))
+WATCHDOG_STATE_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_STATE", "/data/watchdog/state.json"))
+MAX_STATE_AGE_SECONDS = 40 * 60
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 DEFAULT_COOLDOWN_SECONDS = 3600
@@ -160,6 +162,10 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         # Entities whose state "on" means the house is cooling (floor cooling uses the heating valves)
         "cooling_mode_entities": [],
         "climate_overshoot_c": 1.0,
+        # Room driven (heating/cooling) but still this far from its target and not getting closer over 30 min:
+        # e.g. a window left open after the sharp drop is over
+        "stalled_offset_c": 3.0,
+        "stalled_max_progress_30m": 0.1,
         "state_change_domains": ["cover", "lock", "switch"],
         # Valve switching is normal heating/cooling; it is not a trigger on its own
         "state_change_ignore_substrings": ["heating_valve"],
@@ -535,6 +541,8 @@ def evaluate_pre_gate(
     co2_hyst = float(gate_cfg.get("co2_hysteresis", 150.0))
     hum_hyst = float(gate_cfg.get("humidity_hysteresis", 3.0))
     overshoot_c = float(gate_cfg.get("climate_overshoot_c", 1.0))
+    stalled_offset = float(gate_cfg.get("stalled_offset_c", 3.0))
+    stalled_progress = float(gate_cfg.get("stalled_max_progress_30m", 0.1))
     state_change_domains = {str(d).lower() for d in (gate_cfg.get("state_change_domains") or ["cover", "lock", "switch"])}
     cover_excl = tuple(str(s).lower() for s in (gate_cfg.get("open_cover_exclude_substrings") or []))
     open_cover_cold_c = float(gate_cfg.get("open_cover_cold_c", 12.0))
@@ -640,6 +648,17 @@ def evaluate_pre_gate(
                 under = room_mode == "cooling" and (tgt_t - cur_t) >= overshoot_c
                 edge(f"overshoot:{eid}", over, f"overshoot:{eid}")
                 edge(f"undershoot:{eid}", under, f"undershoot:{eid}")
+                # Driven toward the target but far from it and not getting closer (window open, valve stuck)
+                stalled = False
+                if d30 is not None and room_mode in ("heating", "cooling"):
+                    gap = (tgt_t - cur_t) if room_mode == "heating" else (cur_t - tgt_t)
+                    progress = d30 if room_mode == "heating" else -d30
+                    stalled = gap >= stalled_offset and progress <= stalled_progress
+                edge(
+                    f"stalled:{eid}",
+                    stalled,
+                    f"{room_mode}_stalled:{eid}(now={cur_t},target={tgt_t},30m={d30})",
+                )
 
         if eid in prev_states:
             prev = prev_states[eid]
@@ -877,7 +896,9 @@ def run_once(
 
     states = fetch_states()
     snapshot = build_snapshot(states, list(history), now=now, pinned_entities=pinned, config=cfg)
-    history.append((now, _numeric_readings(states)))
+    snap_ids = {str(e["entity_id"]) for e in snapshot["entities"]}
+    history.append((now, {k: v for k, v in _numeric_readings(states).items() if k in snap_ids}))
+    latches_before = copy.deepcopy((gate_state or {}).get("latches", {}))
 
     tracked_prev = prev_states if prev_states is not None else {}
     cooling_ids = {str(e) for e in ((cfg.get("pre_gate") or {}).get("cooling_mode_entities") or [])}
@@ -937,6 +958,9 @@ def run_once(
         cleanup_conversation(conv_id)
 
     if proc.returncode != 0 or result is None:
+        # The AI never saw these triggers: re-arm the one-shot ones so the next cycle tries again
+        if gate_state is not None:
+            gate_state["latches"] = latches_before
         cli = "claude" if profile == "claude_code" else "agy"
         raise RuntimeError(
             f"{cli} watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
@@ -967,6 +991,52 @@ def run_once(
         "snapshot_bytes": snap_bytes,
         "result": result,
     }
+
+
+def save_watchdog_state(
+    path: Path,
+    history: deque[tuple[float, dict[str, float]]],
+    last_seen: dict[str, float],
+    prev_states: dict[str, str],
+    gate_state: dict[str, Any],
+    last_ai_check_ts: float,
+) -> None:
+    """Persist what the pre-gate needs (10/30 min history, latches, dedup) so a restart does not blind it."""
+    data = {
+        "saved": time.time(),
+        "history": [[ts, vals] for ts, vals in history],
+        "last_seen": last_seen,
+        "prev_states": prev_states,
+        "gate_state": gate_state,
+        "last_ai_check_ts": last_ai_check_ts,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:
+        print(f"watchdog: could not save state ({exc})", file=sys.stderr, flush=True)
+
+
+def load_watchdog_state(path: Path, now: float | None = None) -> dict[str, Any]:
+    """Load persisted state; history older than MAX_STATE_AGE_SECONDS is dropped (deltas would be wrong)."""
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    hist = [
+        (float(ts), {str(k): float(v) for k, v in (vals or {}).items()})
+        for ts, vals in (data.get("history") or [])
+        if now - float(ts) <= MAX_STATE_AGE_SECONDS
+    ]
+    data["history"] = hist[-MAX_RING_ENTRIES:]
+    if now - float(data.get("saved", 0)) > MAX_STATE_AGE_SECONDS:
+        data["prev_states"] = {}  # too old to judge state changes against
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1011,8 +1081,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     last_ai_check_ts = time.time()
+    saved = load_watchdog_state(WATCHDOG_STATE_PATH)
+    if saved:
+        history.extend(saved.get("history") or [])
+        last_seen.update(saved.get("last_seen") or {})
+        prev_states.update(saved.get("prev_states") or {})
+        gate_state.update(saved.get("gate_state") or {})
+        last_ai_check_ts = float(saved.get("last_ai_check_ts") or last_ai_check_ts)
     print(
-        f"watchdog: started (profile={profile}, interval={interval_min}m, full_check={full_check_minutes}m, model={model})",
+        f"watchdog: started (profile={profile}, interval={interval_min}m, full_check={full_check_minutes}m, "
+        f"model={model}, restored_samples={len(history)})",
         flush=True,
     )
     # Initial delay so HA bridge and main agent session finish booting first
@@ -1049,6 +1127,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except Exception as exc:
             print(f"watchdog error: {exc}", file=sys.stderr, flush=True)
+        if not args.dry_run:
+            save_watchdog_state(WATCHDOG_STATE_PATH, history, last_seen, prev_states, gate_state, last_ai_check_ts)
         time.sleep(max(1, interval_min) * 60)
 
 
