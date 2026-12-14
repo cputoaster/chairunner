@@ -871,27 +871,99 @@ class TestWatchdogModes(unittest.TestCase):
         snap["entities"][0]["state"] = "on"
         self.assertEqual(self._gate(snap, gate_state=state)[1], ["safety_on:binary_sensor.kitchen_leak"])
 
-    def test_heating_stalled_far_below_target(self):
-        def snap(cur, d30, action="heating"):
-            return {"entities": [{
-                "entity_id": "climate.bath_thermostat", "state": "heat",
-                "attributes": {"current_temperature": cur, "temperature": 23.0, "hvac_action": action},
-                "delta_10m": -0.1, "delta_30m": d30}]}
-        state = {}
-        _, reasons = self._gate(snap(16.0, -0.3), gate_state=state)
-        self.assertEqual(reasons, ["heating_stalled:climate.bath_thermostat(now=16.0,target=23.0,30m=-0.3)"])
-        self.assertEqual(self._gate(snap(15.9, -0.3), gate_state=state)[1], [])  # fires once
-        self.assertEqual(self._gate(snap(17.0, 0.6), gate_state=state)[1], [])  # warming again: re-armed
-        self.assertEqual(len(self._gate(snap(16.9, 0.0), gate_state=state)[1]), 1)
-        self.assertEqual(self._gate(snap(21.0, -0.3), gate_state={})[1], [])  # only 2 C below target
-        self.assertEqual(self._gate(snap(16.0, -0.3, "idle"), gate_state={})[1], [])  # not heating
+    def _room(self, cur, d30, target=23.0, action="heating", valve="on", valve_since=None):
+        valve_entry = {"entity_id": "switch.bath_heating_valve", "state": valve}
+        if valve_since:
+            valve_entry["last_changed"] = valve_since
+        return {"entities": [
+            {"entity_id": "climate.bath_thermostat", "state": "heat",
+             "attributes": {"current_temperature": cur, "temperature": target, "hvac_action": action},
+             "delta_10m": 0.0, "delta_30m": d30},
+            valve_entry,
+        ]}
 
-    def test_cooling_stalled(self):
-        s = {"entities": [{
-            "entity_id": "climate.office_thermostat", "state": "cool",
-            "attributes": {"current_temperature": 28.0, "temperature": 24.0, "hvac_action": "cooling"},
-            "delta_10m": 0.0, "delta_30m": 0.2}]}
-        self.assertTrue(any(r.startswith("cooling_stalled:") for r in self._gate(s, gate_state={})[1]))
+    def test_slow_room_without_learned_rate(self):
+        state = {}
+        _, reasons = self._gate(self._room(16.0, -0.3), gate_state=state)
+        self.assertEqual(reasons, ["heating_slow:climate.bath_thermostat(now=16.0,target=23.0,30m=-0.3,normal_30m=unknown)"])
+        self.assertEqual(self._gate(self._room(15.9, -0.3), gate_state=state)[1], [])  # fires once
+        self.assertEqual(self._gate(self._room(16.5, 0.6), gate_state=state)[1], [])  # moving again: re-armed
+        self.assertEqual(len(self._gate(self._room(16.4, 0.0), gate_state=state)[1]), 1)
+        self.assertEqual(self._gate(self._room(22.6, -0.1), gate_state={})[1], [])  # only 0.4 C below target
+        self.assertEqual(self._gate(self._room(16.0, -0.3, action="idle", valve="off"), gate_state={})[1], [])
+
+    def test_slow_room_uses_learned_normal_rate(self):
+        state = {}
+        for _ in range(5):
+            self._gate(self._room(20.0, 0.4), gate_state=state)  # normal floor heating: +0.4 C / 30 min
+        self.assertAlmostEqual(state["rates"]["climate.bath_thermostat:heating"], 0.4, places=2)
+        self.assertEqual(self._gate(self._room(20.0, 0.2), gate_state=state)[1], [])  # half speed: fine
+        _, reasons = self._gate(self._room(20.0, 0.1), gate_state=state)  # under 30 % of normal: worth a look
+        self.assertTrue(reasons and reasons[0].startswith("heating_slow:") and "normal_30m=0.36" in reasons[0], reasons)
+        self.assertEqual(state["rates"]["climate.bath_thermostat:heating"], 0.36)  # the slow sample was not learned
+
+    def test_slow_room_waits_for_valve_inertia(self):
+        from datetime import datetime as dt, timezone as tzm
+        just_now = dt.fromtimestamp(1000.0 - 600, tzm.utc).isoformat()  # valve opened 10 min ago
+        self.assertEqual(self._gate(self._room(16.0, -0.3, valve_since=just_now), gate_state={})[1], [])
+
+    def test_slow_room_cooling(self):
+        state = {}
+        _, reasons = self._gate(self._room(26.0, 0.1, target=24.0, action="idle"), gate_state=state, cooling_active=True)
+        self.assertTrue(reasons and reasons[0].startswith("cooling_slow:climate.bath_thermostat"), reasons)
+
+    def test_compact_for_prompt_groups_rooms(self):
+        snap = {"ts": "t", "entities": [
+            {"entity_id": "climate.bath_thermostat", "state": "heat",
+             "attributes": {"current_temperature": 18.0, "temperature": 23.0, "hvac_action": "heating"},
+             "delta_10m": -0.1, "delta_30m": -0.3, "delta_60m": -1.2},
+            {"entity_id": "switch.bath_heating_valve", "state": "on", "last_changed": "x"},
+            {"entity_id": "sensor.bath_thermometer_carbon_dioxide", "state": "500", "delta_30m": -40},
+            {"entity_id": "sensor.bath_thermometer_humidity", "state": "50"},
+            {"entity_id": "sensor.bath_thermometer_temperature", "state": "18.0"},
+            {"entity_id": "cover.roof_window", "state": "open"},
+        ]}
+        out = watchdog.compact_for_prompt(snap, {"rates": {"climate.bath_thermostat:heating": 0.4}})
+        self.assertEqual(out["rooms"], [{
+            "room": "bath", "mode": "heating", "now": 18.0, "target": 23.0, "d10m": -0.1, "d30m": -0.3,
+            "d60m": -1.2, "valve": "on", "valve_since": "x", "normal_30m": 0.4, "co2": "500", "co2_d30m": -40,
+            "hum": "50"}])
+        self.assertEqual([e["entity_id"] for e in out["entities"]], ["cover.roof_window"])
+
+    def test_ai_requested_recheck(self):
+        import subprocess as sp
+        states = [{"entity_id": "cover.garage_door", "state": "closed", "attributes": {}}]
+        answer = {"anomaly": False, "severity": "none", "dedup_key": "", "title": "", "summary": "", "entities": [],
+                  "suggested_action": "", "recheck_minutes": 20, "watch_note": "bath cooling; window open?"}
+        prompts = []
+
+        def fake_run(cmd, **kw):
+            prompts.append(cmd[cmd.index("-p") + 1])
+            return sp.CompletedProcess(cmd, 0, json.dumps({"structured_output": answer}), "")
+
+        old = (watchdog.fetch_states, watchdog.subprocess.run, watchdog.WATCHDOG_CWD)
+        tmp = tempfile.TemporaryDirectory()
+        watchdog.fetch_states, watchdog.subprocess.run, watchdog.WATCHDOG_CWD = (lambda *a, **k: states), fake_run, Path(tmp.name)
+        gate_state = {}
+        common = dict(model="haiku", last_seen={}, dry_run=True, config=watchdog.DEFAULT_WATCHDOG_CONFIG,
+                      profile="claude_code", gate_state=gate_state, full_check_minutes=0)
+        try:
+            out = watchdog.run_once(history=watchdog.deque(maxlen=8), prev_states={}, last_ai_check_ts=time.time(),
+                                    force_ai=True, **common)
+            self.assertTrue(out["ai_called"])
+            self.assertEqual(gate_state["recheck"]["note"], "bath cooling; window open?")
+            out = watchdog.run_once(history=watchdog.deque(maxlen=8), prev_states={"cover.garage_door": "closed"},
+                                    last_ai_check_ts=time.time(), **common)
+            self.assertFalse(out["ai_called"])  # quiet and not due yet
+            gate_state["recheck"]["at"] = 0
+            out = watchdog.run_once(history=watchdog.deque(maxlen=8), prev_states={"cover.garage_door": "closed"},
+                                    last_ai_check_ts=time.time(), **common)
+            self.assertTrue(out["ai_called"])
+            self.assertIn("ai_recheck:bath cooling; window open?", out["pre_gate_reasons"])
+            self.assertIn("Your Note From The Previous Check", prompts[-1])
+        finally:
+            watchdog.fetch_states, watchdog.subprocess.run, watchdog.WATCHDOG_CWD = old
+            tmp.cleanup()
 
     def test_watchdog_state_roundtrip_and_age(self):
         from collections import deque
@@ -899,8 +971,8 @@ class TestWatchdogModes(unittest.TestCase):
             path = Path(td) / "state.json"
             hist = deque([(1000.0, {"climate.a": 20.0}), (3000.0, {"climate.a": 19.0})], maxlen=6)
             watchdog.save_watchdog_state(path, hist, {"k": 1.0}, {"cover.x": "closed"}, {"latches": {"a": True}}, 2500.0)
-            data = watchdog.load_watchdog_state(path, now=1000.0 + 41 * 60)
-            self.assertEqual(data["history"], [(3000.0, {"climate.a": 19.0})])  # the 41-min-old sample is dropped
+            data = watchdog.load_watchdog_state(path, now=1000.0 + 71 * 60)
+            self.assertEqual(data["history"], [(3000.0, {"climate.a": 19.0})])  # the 71-min-old sample is dropped
             self.assertEqual(data["gate_state"], {"latches": {"a": True}})
             self.assertEqual(watchdog.load_watchdog_state(Path(td) / "missing.json"), {})
 

@@ -34,12 +34,12 @@ WATCHDOG_CONFIG_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CONFIG", "/data/
 WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
 WATCHDOG_CWD = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CWD", "/data/watchdog"))
 WATCHDOG_STATE_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_STATE", "/data/watchdog/state.json"))
-MAX_STATE_AGE_SECONDS = 40 * 60
+MAX_STATE_AGE_SECONDS = 70 * 60
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 DEFAULT_COOLDOWN_SECONDS = 3600
 DEFAULT_FULL_CHECK_MINUTES = 120
-MAX_RING_ENTRIES = 6
+MAX_RING_ENTRIES = 8
 MAX_SNAPSHOT_BYTES = 85000
 
 ENTITY_REF_RE = re.compile(
@@ -59,8 +59,21 @@ WATCHDOG_JSON_SCHEMA = {
             "items": {"type": "string"},
         },
         "suggested_action": {"type": "string"},
+        # The AI decides when it wants to look again and what to look at (a stateless check's only memory)
+        "recheck_minutes": {"type": "integer", "minimum": 0, "maximum": 180},
+        "watch_note": {"type": "string"},
     },
-    "required": ["anomaly", "severity", "dedup_key", "title", "summary", "entities", "suggested_action"],
+    "required": [
+        "anomaly",
+        "severity",
+        "dedup_key",
+        "title",
+        "summary",
+        "entities",
+        "suggested_action",
+        "recheck_minutes",
+        "watch_note",
+    ],
     "additionalProperties": False,
 }
 
@@ -162,10 +175,13 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         # Entities whose state "on" means the house is cooling (floor cooling uses the heating valves)
         "cooling_mode_entities": [],
         "climate_overshoot_c": 1.0,
-        # Room driven (heating/cooling) but still this far from its target and not getting closer over 30 min:
-        # e.g. a window left open after the sharp drop is over
-        "stalled_offset_c": 3.0,
-        "stalled_max_progress_30m": 0.1,
+        # "Worth a look" (the AI judges): a room driven toward its target for look_min_driven_minutes, at least
+        # look_gap_c away from it, and moving toward it slower than look_rate_fraction of its own learned normal
+        # rate for that mode (or not at all / the wrong way while nothing is learned yet)
+        "look_gap_c": 0.5,
+        "look_rate_fraction": 0.3,
+        "look_min_driven_minutes": 30,
+        "rate_learn_alpha": 0.2,
         "state_change_domains": ["cover", "lock", "switch"],
         # Valve switching is normal heating/cooling; it is not a trigger on its own
         "state_change_ignore_substrings": ["heating_valve"],
@@ -444,6 +460,7 @@ def build_snapshot(
     hist_list = list(history or [])
     sample_10m = _nearest_sample(hist_list, ts - 10 * 60)
     sample_30m = _nearest_sample(hist_list, ts - 30 * 60)
+    sample_60m = _nearest_sample(hist_list, ts - 60 * 60)
     snap_cfg = (config or DEFAULT_WATCHDOG_CONFIG).get("snapshot") or DEFAULT_WATCHDOG_CONFIG["snapshot"]
     watched_domains = {str(d).lower() for d in (snap_cfg.get("domains") or [])}
 
@@ -473,6 +490,8 @@ def build_snapshot(
                 item["delta_10m"] = round(cur_val - sample_10m[entity_id], 3)
             if sample_30m and entity_id in sample_30m:
                 item["delta_30m"] = round(cur_val - sample_30m[entity_id], 3)
+            if sample_60m and entity_id in sample_60m:
+                item["delta_60m"] = round(cur_val - sample_60m[entity_id], 3)
 
         entities.append(item)
 
@@ -541,8 +560,11 @@ def evaluate_pre_gate(
     co2_hyst = float(gate_cfg.get("co2_hysteresis", 150.0))
     hum_hyst = float(gate_cfg.get("humidity_hysteresis", 3.0))
     overshoot_c = float(gate_cfg.get("climate_overshoot_c", 1.0))
-    stalled_offset = float(gate_cfg.get("stalled_offset_c", 3.0))
-    stalled_progress = float(gate_cfg.get("stalled_max_progress_30m", 0.1))
+    look_gap = float(gate_cfg.get("look_gap_c", 0.5))
+    look_fraction = float(gate_cfg.get("look_rate_fraction", 0.3))
+    look_min_driven = float(gate_cfg.get("look_min_driven_minutes", 30))
+    learn_alpha = float(gate_cfg.get("rate_learn_alpha", 0.2))
+    rates: dict[str, float] = gate_state.setdefault("rates", {}) if gate_state is not None else {}
     state_change_domains = {str(d).lower() for d in (gate_cfg.get("state_change_domains") or ["cover", "lock", "switch"])}
     cover_excl = tuple(str(s).lower() for s in (gate_cfg.get("open_cover_exclude_substrings") or []))
     open_cover_cold_c = float(gate_cfg.get("open_cover_cold_c", 12.0))
@@ -589,14 +611,15 @@ def evaluate_pre_gate(
         elif not active and latches.get(key):
             latches.pop(key, None)
 
+    def room_valve(room_prefix: str) -> dict[str, Any] | None:
+        for v_id, v_entry in entity_map.items():
+            if v_id.startswith("switch.") and "heating_valve" in v_id and room_prefix in v_id:
+                return v_entry
+        return None
+
     def room_valve_on(room_prefix: str) -> bool:
-        return any(
-            v_id.startswith("switch.")
-            and "heating_valve" in v_id
-            and room_prefix in v_id
-            and str(v_entry.get("state", "")).lower() == "on"
-            for v_id, v_entry in entity_map.items()
-        )
+        valve = room_valve(room_prefix)
+        return valve is not None and str(valve.get("state", "")).lower() == "on"
 
     for entry in entities:
         eid = str(entry.get("entity_id", ""))
@@ -648,17 +671,31 @@ def evaluate_pre_gate(
                 under = room_mode == "cooling" and (tgt_t - cur_t) >= overshoot_c
                 edge(f"overshoot:{eid}", over, f"overshoot:{eid}")
                 edge(f"undershoot:{eid}", under, f"undershoot:{eid}")
-                # Driven toward the target but far from it and not getting closer (window open, valve stuck)
-                stalled = False
+                # Driven toward the target but slower than this room normally manages (window or door open, valve
+                # stuck, weak floor cooling on a hot day): worth a look; the AI judges with the context
+                slow = False
                 if d30 is not None and room_mode in ("heating", "cooling"):
                     gap = (tgt_t - cur_t) if room_mode == "heating" else (cur_t - tgt_t)
                     progress = d30 if room_mode == "heating" else -d30
-                    stalled = gap >= stalled_offset and progress <= stalled_progress
-                edge(
-                    f"stalled:{eid}",
-                    stalled,
-                    f"{room_mode}_stalled:{eid}(now={cur_t},target={tgt_t},30m={d30})",
-                )
+                    rate_key = f"{eid}:{room_mode}"
+                    normal = rates.get(rate_key)
+                    # Learn only from normal-looking periods, so an open-window episode does not lower "normal"
+                    if gap >= look_gap and progress > 0 and (normal is None or progress > look_fraction * normal):
+                        rates[rate_key] = round(
+                            progress if normal is None else (1 - learn_alpha) * normal + learn_alpha * progress, 3
+                        )
+                    valve = room_valve(room_prefix)
+                    since = _parse_iso_ts((valve or {}).get("last_changed")) if valve else None
+                    driven_long = since is None or (ts - since) >= look_min_driven * 60
+                    limit = look_fraction * normal if normal else 0.0
+                    slow = driven_long and gap >= look_gap and progress <= limit
+                    reason = (
+                        f"{room_mode}_slow:{eid}(now={cur_t},target={tgt_t},30m={d30},"
+                        f"normal_30m={normal if normal is not None else 'unknown'})"
+                    )
+                else:
+                    reason = ""
+                edge(f"slow:{eid}", slow, reason)
 
         if eid in prev_states:
             prev = prev_states[eid]
@@ -732,10 +769,100 @@ def evaluate_pre_gate(
     return bool(reasons), reasons
 
 
+ROOM_SENSOR_KINDS = (("temp", ("temperature",)), ("co2", ("carbon_dioxide", "co2")), ("hum", ("humidity",)))
+
+
+def compact_for_prompt(
+    snapshot: dict[str, Any],
+    gate_state: dict[str, Any] | None = None,
+    cooling_active: bool = False,
+) -> dict[str, Any]:
+    """One line per thermostat room (mode, target, trends, valve, CO2, humidity, learned normal rate) plus the
+    remaining entities, so the AI can compare rooms (e.g. neighbours cooling together = door open) cheaply."""
+    entities = list(snapshot.get("entities") or [])
+    by_id = {str(e.get("entity_id")): e for e in entities}
+    rooms: dict[str, dict[str, Any]] = {}
+    for eid, e in by_id.items():
+        if eid.startswith("climate."):
+            rooms[eid.removeprefix("climate.").removesuffix("_thermostat")] = {"climate": eid}
+    keys = sorted(rooms, key=len, reverse=True)
+    used: set[str] = set()
+    for eid in by_id:
+        if eid.startswith("climate."):
+            used.add(eid)
+            continue
+        key = next((k for k in keys if k in eid), None)
+        if key is None:
+            continue
+        if eid.startswith("switch.") and "heating_valve" in eid:
+            rooms[key].setdefault("valve", eid)
+            used.add(eid)
+        elif eid.startswith("sensor."):
+            for kind, toks in ROOM_SENSOR_KINDS:
+                if any(t in eid for t in toks) and kind not in rooms[key]:
+                    rooms[key][kind] = eid
+                    used.add(eid)
+                    break
+    rates = (gate_state or {}).get("rates") or {}
+    out_rooms = []
+    for key in sorted(rooms):
+        r = rooms[key]
+        c = by_id[r["climate"]]
+        attrs = c.get("attributes") or {}
+        valve = by_id.get(r.get("valve", ""), {})
+        action = str(attrs.get("hvac_action") or "")
+        driven = action in ("heating", "cooling") or str(valve.get("state", "")).lower() == "on"
+        mode = "cooling" if action == "cooling" or (driven and cooling_active) else ("heating" if driven else "idle")
+        row: dict[str, Any] = {
+            "room": key,
+            "mode": mode,
+            "now": attrs.get("current_temperature"),
+            "target": attrs.get("temperature"),
+        }
+        for w in ("10m", "30m", "60m"):
+            if c.get(f"delta_{w}") is not None:
+                row[f"d{w}"] = c[f"delta_{w}"]
+        if valve:
+            row["valve"] = valve.get("state")
+            row["valve_since"] = valve.get("last_changed")
+        normal = rates.get(f"{r['climate']}:{mode}")
+        if normal is not None:
+            row["normal_30m"] = normal
+        for kind in ("co2", "hum"):
+            sensor = by_id.get(r.get(kind, ""))
+            if sensor:
+                row[kind] = sensor.get("state")
+                if sensor.get("delta_30m") is not None:
+                    row[f"{kind}_d30m"] = sensor["delta_30m"]
+        out_rooms.append(row)
+    others = []
+    for e in entities:
+        if str(e.get("entity_id")) in used:
+            continue
+        item = dict(e)
+        # For plain sensors only a value and its trend matter (last_changed is kept when unavailable)
+        if str(item.get("entity_id", "")).startswith("sensor.") and item.get("state") not in ("unavailable", "unknown"):
+            item.pop("last_changed", None)
+            attrs = {k: v for k, v in (item.get("attributes") or {}).items() if k != "unit_of_measurement"}
+            if attrs:
+                item["attributes"] = attrs
+            else:
+                item.pop("attributes", None)
+        others.append(item)
+    return {
+        "ts": snapshot.get("ts"),
+        "cooling_season": cooling_active,
+        "rooms": out_rooms,
+        "entity_count": len(others),
+        "entities": others,
+    }
+
+
 def build_prompt(
     snapshot: dict[str, Any],
     rules_text: str,
     pre_gate_reasons: list[str] | None = None,
+    previous_note: str | None = None,
 ) -> str:
     rules_block = rules_text.strip() or (
         "Flag clear anomalies only (e.g. rapid temperature drop indicating an open window, "
@@ -746,14 +873,21 @@ def build_prompt(
     if pre_gate_reasons:
         bullets = "\n".join(f"- {r}" for r in pre_gate_reasons[:20])
         trigger_section = f"\n## Pre-Gate Triggers\n{bullets}\n"
+    note_section = f"\n## Your Note From The Previous Check\n{previous_note}\n" if previous_note else ""
     return (
         "You are a stateless Home Assistant anomaly watchdog.\n"
         "Analyze ONLY the JSON snapshot below against the Watchdog Rules.\n"
         "Do NOT invoke any tools, run shell commands, or read/write files.\n"
+        "Judge in context instead of by fixed numbers: outdoor temperature, how strongly heating or cooling can act "
+        "(floor heating/cooling is slow), each room's learned normal_30m rate, how long a situation has lasted, and "
+        "what neighbouring rooms do (rooms changing together suggest an open interior door; one room alone suggests "
+        "its window). Pre-gate triggers only say what is worth a look, not that something is wrong.\n"
         "If everything looks normal or uncertain, return anomaly=false with severity='none'.\n"
-        "When reporting an anomaly, set a short stable lowercase dedup_key (e.g. 'open_window:office').\n\n"
+        "When reporting an anomaly, set a short stable lowercase dedup_key (e.g. 'open_window:office').\n"
+        "If a situation should be followed (e.g. a room drifting that may be an open window), set recheck_minutes "
+        "(5-180) and a short watch_note with what to verify next time; otherwise recheck_minutes=0 and watch_note=''.\n\n"
         f"## Watchdog Rules\n{rules_block}\n"
-        f"{trigger_section}\n"
+        f"{trigger_section}{note_section}\n"
         f"## Current Snapshot (JSON)\n{json.dumps(snapshot, separators=(',', ':'))}\n"
     )
 
@@ -920,7 +1054,12 @@ def run_once(
         for entry in snapshot["entities"]:
             prev_states[str(entry["entity_id"])] = str(entry.get("state", ""))
 
-    snap_bytes = len(json.dumps(snapshot, separators=(",", ":")))
+    recheck = (gate_state or {}).get("recheck") or {}
+    if recheck and float(recheck.get("at", 0)) <= now:
+        should_call_ai = True
+        reasons = reasons + [f"ai_recheck:{recheck.get('note') or 'requested'}"]
+    compact = compact_for_prompt(snapshot, gate_state, cooling_active)
+    snap_bytes = len(json.dumps(compact, separators=(",", ":")))
     if not force_ai and not should_call_ai:
         return {
             "ai_called": False,
@@ -933,7 +1072,11 @@ def run_once(
             "result": None,
         }
 
-    prompt = build_prompt(snapshot, rules_text, pre_gate_reasons=reasons)
+    previous_note = None
+    if recheck.get("note") and now - float(recheck.get("set", 0)) < 6 * 3600:
+        set_at = datetime.fromtimestamp(float(recheck.get("set", now))).strftime("%H:%M")
+        previous_note = f"({set_at}) {recheck['note']}"
+    prompt = build_prompt(compact, rules_text, pre_gate_reasons=reasons, previous_note=previous_note)
     schema_str = json.dumps(WATCHDOG_JSON_SCHEMA, separators=(",", ":"))
     # Claude Code would load CLAUDE.md (= AGENTS.md) from the workspace into every check; keep it out
     if profile == "claude_code":
@@ -965,6 +1108,17 @@ def run_once(
         raise RuntimeError(
             f"{cli} watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
         )
+
+    if gate_state is not None:
+        minutes = int(result.get("recheck_minutes") or 0)
+        if minutes > 0:
+            gate_state["recheck"] = {
+                "at": now + min(180, max(5, minutes)) * 60,
+                "set": now,
+                "note": str(result.get("watch_note") or "")[:500],
+            }
+        else:
+            gate_state.pop("recheck", None)
 
     cooldown = int(cfg.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS))
     cooldown_info = int(cfg.get("cooldown_info_seconds", 3 * cooldown))
@@ -1116,7 +1270,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"watchdog: AI checked {outcome['entity_count']} entities ({outcome['snapshot_bytes']}B) "
                     f"reasons={outcome['pre_gate_reasons']} anomaly={res.get('anomaly')} "
-                    f"severity={res.get('severity')} escalated={outcome['escalated']}",
+                    f"severity={res.get('severity')} escalated={outcome['escalated']}"
+                    f"{' recheck=' + str(res.get('recheck_minutes')) + 'm' if res.get('recheck_minutes') else ''}",
                     flush=True,
                 )
             else:

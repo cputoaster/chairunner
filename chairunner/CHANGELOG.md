@@ -4,6 +4,13 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.4] - 2026-12-14
+
+### Changed
+- **Watchdog judges in context instead of fixed thresholds:** the 0.5.3 `stalled` trigger (3 °C) is replaced by an adaptive "worth a look": each room's normal rate toward its target is learned per mode (heating/cooling) from normal periods, and a room driven for 30 min, 0.5 °C or more off target and moving slower than 30 % of its own normal rate triggers one AI look. The prompt asks the AI to weigh outdoor temperature, the strength of floor heating/cooling, duration and neighbouring rooms (open interior doors).
+- **AI follow-ups:** the watchdog's answer has `recheck_minutes` and `watch_note`; the watchdog looks again when asked and hands the note back.
+- **Compact prompt:** one line per thermostat room plus trimmed plain sensors, about half the tokens per check; 60-minute trends; history kept 70 min.
+
 ## [0.5.3] - 2026-12-14
 
 ### Added
