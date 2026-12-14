@@ -24,11 +24,16 @@ while true; do
     MODEL="$(opt_str model '')"
     AGENT_CMD="$(opt_str agent_command '')"
     RESUME="$(opt_str resume_on_restart false)"
+    RUNNER_MODE="$(opt_str runner_mode jobs)"
     LOCAL_LLM_URL="$(opt_str local_llm_base_url '')"
     LOCAL_LLM_MODEL="$(opt_str local_llm_model '')"
 
     echo "============================================================"
-    echo "[ChaiRunner] Profile=${PROFILE} | Model=${MODEL:-default} | $(date)"
+    echo "[ChaiRunner] Profile=${PROFILE} | Model=${MODEL:-default} | Runner=${RUNNER_MODE} | $(date)"
+    if [ "$RUNNER_MODE" = "jobs" ]; then
+        echo "[ChaiRunner] Jobs and events run as one-shot sessions (runner.py, /data/workspace/jobs.json)."
+        echo "[ChaiRunner] This session is for you: it stays idle (no tokens) until you type."
+    fi
     echo "============================================================"
 
     if [ -n "$AGENT_CMD" ]; then
@@ -50,7 +55,7 @@ while true; do
         fi
         if [ "$RESUME" = "true" ]; then
             ARGS+=(--continue)
-        else
+        elif [ "$RUNNER_MODE" != "jobs" ]; then
             clear
             # agy --remote-control ignores -i on startup, so inject bootstrap once RC is ready
             (
@@ -73,14 +78,25 @@ while true; do
             unset BOOTSTRAP_PID
         fi
     elif [ "$PROFILE" = "claude_code" ]; then
-        ARGS=()
+        while ! claude auth status >/dev/null 2>&1; do
+            echo ""
+            echo "[ChaiRunner] Claude Code is not signed in yet."
+            echo "[ChaiRunner] Follow the URL below in your browser and paste the code:"
+            echo ""
+            claude auth login || true
+            sleep 2
+        done
+
+        ARGS=(--remote-control chairunner)
         if [ -n "$MODEL" ] && [[ "$MODEL" != gemini-* ]]; then
             ARGS+=(--model "$MODEL")
         fi
         if [ "$RESUME" = "true" ]; then
             ARGS+=(--continue)
         fi
-        ARGS+=("$BOOTSTRAP_PROMPT")
+        if [ "$RUNNER_MODE" != "jobs" ]; then
+            ARGS+=("$BOOTSTRAP_PROMPT")
+        fi
         claude "${ARGS[@]}"
         RC=$?
     elif [ "$PROFILE" = "opencode" ]; then

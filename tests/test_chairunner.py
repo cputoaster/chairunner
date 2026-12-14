@@ -15,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ha_bridge  # noqa: E402
 import opencode_config  # noqa: E402
+import runner  # noqa: E402
 import wait_for_ha_event  # noqa: E402
 import watchdog  # noqa: E402
 
@@ -466,6 +467,36 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(cid, "conv-123")
         self.assertFalse(result["anomaly"])
 
+    def test_parse_claude_output(self):
+        stdout = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": "sess-1",
+            "result": '{"anomaly":true,"severity":"warning","title":"CO2"}',
+            "structured_output": {"anomaly": True, "severity": "warning", "title": "CO2"},
+        })
+        result, _ = watchdog.parse_agy_output(stdout)
+        self.assertTrue(result["anomaly"])
+        # Without structured_output the JSON text in "result" is used
+        stdout = json.dumps({"type": "result", "result": '{"anomaly":false,"severity":"none"}'})
+        result, _ = watchdog.parse_agy_output(stdout)
+        self.assertEqual(result["severity"], "none")
+
+    def test_watchdog_model_and_command_per_profile(self):
+        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", None), "gemini-4-hydrogen-low")
+        self.assertEqual(watchdog.resolve_watchdog_model("claude_code", "gemini-4-hydrogen-low"), "haiku")
+        self.assertEqual(watchdog.resolve_watchdog_model("claude_code", "sonnet"), "sonnet")
+        self.assertEqual(watchdog.resolve_watchdog_model("claude_code", ""), "haiku")
+        cmd = watchdog.build_cli_command("claude_code", "PROMPT", "haiku", "{}")
+        self.assertTrue(cmd[0].endswith("claude"))
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertNotIn("--print-timeout", cmd)
+        cmd = watchdog.build_cli_command("antigravity", "PROMPT", "m", "{}")
+        self.assertTrue(cmd[0].endswith("agy"))
+        self.assertIn("--print-timeout", cmd)
+
     def test_extract_rule_entity_ids_and_slim_filtering(self):
         rules = "Watch sensor.custom_buffer_pressure and binary_sensor.custom_pump_fault closely."
         pinned = watchdog.extract_rule_entity_ids(rules)
@@ -729,6 +760,297 @@ class WatchdogTests(unittest.TestCase):
         )
         self.assertTrue(call_ai_dis)
         self.assertEqual(reasons_dis, ["pre_gate_disabled"])
+
+
+class TestWatchdogModes(unittest.TestCase):
+    def _snap(self, d10, d30, action="idle", valve="off"):
+        return {
+            "entities": [
+                {
+                    "entity_id": "climate.office_thermostat",
+                    "state": "heat",
+                    "attributes": {"current_temperature": 21.0, "temperature": 21.0, "hvac_action": action},
+                    "delta_10m": d10,
+                    "delta_30m": d30,
+                },
+                {"entity_id": "switch.office_heating_valve", "state": valve},
+            ]
+        }
+
+    def _gate(self, snap, prev=None, **kw):
+        return watchdog.evaluate_pre_gate(
+            snap, prev or {}, last_ai_check_ts=0, now=1000.0, full_check_minutes=0, local_hour=14, **kw
+        )
+
+    def test_heating_rise_within_tolerance_is_quiet(self):
+        call_ai, reasons = self._gate(self._snap(0.5, 1.0, "heating", "on"))
+        self.assertFalse(call_ai, reasons)
+
+    def test_heating_rise_beyond_tolerance_triggers(self):
+        call_ai, reasons = self._gate(self._snap(0.7, 1.0, "heating", "on"))
+        self.assertTrue(any(r.startswith("temp_rise_fast:climate.office_thermostat(heating") for r in reasons))
+
+    def test_cooling_rise_triggers_and_drop_is_expected(self):
+        _, reasons = self._gate(self._snap(0.4, 0.5, "idle", "on"), cooling_active=True)
+        self.assertTrue(any(r.startswith("temp_rise:climate.office_thermostat(cooling") for r in reasons))
+        call_ai, reasons = self._gate(self._snap(-0.5, -1.0, "idle", "on"), cooling_active=True)
+        self.assertFalse(call_ai, reasons)
+        _, reasons = self._gate(self._snap(-0.7, -1.0, "idle", "on"), cooling_active=True)
+        self.assertTrue(any(r.startswith("temp_drop_fast:") for r in reasons))
+
+    def test_heating_drop_still_triggers(self):
+        _, reasons = self._gate(self._snap(-0.4, -0.5, "heating", "on"))
+        self.assertTrue(any(r.startswith("temp_drop:climate.office_thermostat(heating") for r in reasons))
+
+    def test_heating_valve_switching_is_not_a_trigger(self):
+        snap = self._snap(0.0, 0.0, "heating", "on")
+        prev = {"switch.office_heating_valve": "off", "climate.office_thermostat": "heat"}
+        call_ai, reasons = self._gate(snap, prev)
+        self.assertFalse(call_ai, reasons)
+
+    def test_co2_latch_and_hysteresis(self):
+        state = {}
+
+        def gate(v):
+            snap = {"entities": [{"entity_id": "sensor.bedroom_carbon_dioxide", "state": str(v)}]}
+            return self._gate(snap, gate_state=state)[1]
+
+        self.assertEqual(gate(1400), [])
+        self.assertEqual(gate(1520), ["co2_crossed:sensor.bedroom_carbon_dioxide=1520"])
+        self.assertEqual(gate(1490), [])  # still within hysteresis: no re-trigger
+        self.assertEqual(gate(1530), [])
+        self.assertEqual(gate(1300), [])  # fell below 1500 - 150: re-armed
+        self.assertEqual(gate(1510), ["co2_crossed:sensor.bedroom_carbon_dioxide=1510"])
+
+    def test_persistent_condition_fires_once(self):
+        state = {}
+        snap = {"entities": [{"entity_id": "binary_sensor.kitchen_leak", "state": "on"}]}
+        self.assertEqual(self._gate(snap, gate_state=state)[1], ["safety_on:binary_sensor.kitchen_leak"])
+        self.assertEqual(self._gate(snap, gate_state=state)[1], [])
+        snap["entities"][0]["state"] = "off"
+        self._gate(snap, gate_state=state)
+        snap["entities"][0]["state"] = "on"
+        self.assertEqual(self._gate(snap, gate_state=state)[1], ["safety_on:binary_sensor.kitchen_leak"])
+
+    def test_should_escalate_severity_upgrade(self):
+        last_seen, last_sev = {}, {}
+        warn = {"anomaly": True, "severity": "warning", "dedup_key": "high_co2:bedroom"}
+        crit = dict(warn, severity="critical")
+        self.assertTrue(watchdog.should_escalate(warn, last_seen, now=0, last_severity=last_sev))
+        self.assertFalse(watchdog.should_escalate(warn, last_seen, now=600, last_severity=last_sev))
+        self.assertTrue(watchdog.should_escalate(crit, last_seen, now=900, last_severity=last_sev))
+        self.assertFalse(watchdog.should_escalate(warn, last_seen, now=1200, last_severity=last_sev))
+        info = {"anomaly": True, "severity": "info", "dedup_key": "x"}
+        self.assertTrue(watchdog.should_escalate(info, last_seen, now=0, last_severity=last_sev, cooldown_info_seconds=10800))
+        self.assertFalse(watchdog.should_escalate(info, last_seen, now=4000, last_severity=last_sev, cooldown_info_seconds=10800))
+
+
+class TestRunner(unittest.TestCase):
+    TZ = runner.get_tz("UTC")
+
+    def test_cron_match(self):
+        from datetime import datetime as dt
+        t = dt(2026, 12, 14, 18, 15, tzinfo=self.TZ)  # Monday
+        self.assertTrue(runner.cron_match("15 18 * * *", t))
+        self.assertFalse(runner.cron_match("15 6 * * *", t))
+        self.assertTrue(runner.cron_match("15 2,8,10,12,14,16,18,20,22 * * *", t))
+        self.assertTrue(runner.cron_match("*/15 18-22 * * *", t))
+        self.assertTrue(runner.cron_match("15 18 * * 1-5", t))
+        self.assertFalse(runner.cron_match("15 18 * * 0,6", t))
+        self.assertTrue(runner.cron_match("15 18 * * 7", dt(2026, 12, 13, 18, 15, tzinfo=self.TZ)))  # Sunday
+
+    def _facts(self, **over):
+        hours = {f"2026-12-14T{h:02d}": {"t": 5.0, "p": 0.0, "pp": 5.0, "g": 10.0, "w": 5.0, "s": 0.0, "c": "cloudy"} for h in range(10, 20)}
+        facts = {
+            "forecast": hours,
+            "obs": {"temp": 5.5, "gust": 5.0, "rain_rate": 0.0, "dev": 0.5},
+            "solar": {"sensor.solar_forecast_tomorrow": {"date": "2026-12-14", "v": 10.0}},
+            "solar_covered": "off",
+            "plan_created": "2026-12-14T08:00+01:00",
+            "tariffs": {"2026-12-14": 92, "2026-12-15": 0},
+        }
+        facts.update(over)
+        return json.loads(json.dumps(facts))
+
+    PC = {"plan_entity": "sensor.energy_plan", "max_plan_age_hours": 20}
+
+    def _diff(self, base, cur, rules=runner.ALL_RULES):
+        from datetime import datetime as dt, timezone as tzm
+        now = dt(2026, 12, 14, 11, 30, tzinfo=tzm.utc)
+        return runner.diff_facts(base, cur, self.PC, now, rules)
+
+    def test_precheck_quiet_when_nothing_changed(self):
+        self.assertEqual(self._diff(self._facts(), self._facts()), [])
+
+    def test_precheck_temperature_one_degree(self):
+        cur = self._facts()
+        cur["forecast"]["2026-12-14T15"]["t"] = 5.9
+        self.assertEqual(self._diff(self._facts(), cur), [])
+        cur["forecast"]["2026-12-14T15"]["t"] = 6.0
+        self.assertEqual(self._diff(self._facts(), cur), ["forecast_temp:2026-12-14T15Z 5.0->6.0C"])
+
+    def test_precheck_sun_wind_rain(self):
+        cur = self._facts()
+        cur["forecast"]["2026-12-14T13"]["s"] = 30.0
+        cur["forecast"]["2026-12-14T16"]["g"] = 35.0
+        cur["forecast"]["2026-12-14T17"]["p"] = 1.2
+        reasons = self._diff(self._facts(), cur)
+        self.assertTrue(any(r.startswith("forecast_sun:") for r in reasons), reasons)
+        self.assertTrue(any(r.startswith("forecast_gusts:2026-12-14T16Z") for r in reasons), reasons)
+        self.assertTrue(any(r.startswith("rain_now_expected:2026-12-14T17Z") for r in reasons), reasons)
+        # Past hours are ignored
+        cur = self._facts()
+        cur["forecast"]["2026-12-14T10"]["t"] = 9.0
+        self.assertEqual(self._diff(self._facts(), cur), [])
+
+    def test_precheck_observed_uses_deviation_change(self):
+        cur = self._facts()
+        cur["obs"]["temp"] = 6.4  # forecast 5.0: deviation 1.4 vs 0.5 at baseline -> 0.9, below 1.0
+        self.assertEqual(self._diff(self._facts(), cur), [])
+        cur["obs"]["temp"] = 6.6
+        self.assertTrue(self._diff(self._facts(), cur)[0].startswith("observed_temp:"))
+        cur = self._facts()
+        cur["obs"]["rain_rate"] = 0.4
+        cur["obs"]["gust"] = 40.0
+        reasons = self._diff(self._facts(), cur)
+        self.assertIn("observed_rain:0.4mm/h", reasons)
+        self.assertIn("observed_gust:40km/h", reasons)
+
+    def test_precheck_solar_tariffs_plan_age_and_rule_subset(self):
+        cur = self._facts()
+        cur["solar"]["sensor.solar_forecast_tomorrow"]["v"] = 12.5
+        cur["tariffs"]["2026-12-15"] = 96
+        cur["plan_created"] = "2026-12-13T12:00+01:00"
+        reasons = self._diff(self._facts(), cur)
+        self.assertIn("solar_forecast:sensor.solar_forecast_tomorrow 10.0->12.5kWh", reasons)
+        self.assertIn("tariffs_published:2026-12-15", reasons)
+        self.assertTrue(any(r.startswith("plan_old:") for r in reasons))
+        self.assertEqual(self._diff(self._facts(), cur, rules=["tariffs"]), ["tariffs_published:2026-12-15"])
+        self.assertEqual(self._diff(None, self._facts(), rules=["tariffs"]), ["no_baseline"])
+        self.assertEqual(self._diff(None, self._facts(), rules=["tariffs_missing"]), ["tariffs_missing:2026-12-15"])
+        self.assertEqual(self._diff(None, cur, rules=["tariffs_missing"]), [])
+
+    def test_collect_facts_with_fakes(self):
+        from datetime import datetime as dt, timezone as tzm
+        now = dt(2026, 12, 14, 11, 30, tzinfo=tzm.utc)
+        fc = [{"datetime": f"2026-12-14T{h:02d}:00:00+00:00", "temperature": 5.0 + h / 10, "precipitation": 0.0,
+               "precipitation_probability": 3.0, "wind_gust_speed": 9.0, "wind_speed": 4.0, "sunshine": 10, "condition": "cloudy"}
+              for h in range(8, 24)]
+        states = {"sensor.out": {"state": "6.5"}, "sensor.energy_plan": {"state": "2026-12-14T08:00+01:00"},
+                  "weather.x": {"state": "cloudy", "attributes": {"attribution": "Source: Example"}}}
+        pc = {"weather_entity": "weather.x", "outdoor_temp_entity": "sensor.out", "plan_entity": "sensor.energy_plan",
+              "tariff_sources": [{"name": "a", "url": "u"}, {"name": "b", "url": "u"}], "horizon_hours": 6}
+        facts = runner.collect_facts(pc, now, self.TZ, states_fn=lambda: states, forecast_fn=lambda e: fc,
+                                     tariff_fn=lambda src, d, tz: 96 if src["name"] == "a" else (96 if d.day == 14 else 0))
+        self.assertEqual(sorted(facts["forecast"])[0], "2026-12-14T11")
+        self.assertEqual(sorted(facts["forecast"])[-1], "2026-12-14T17")
+        self.assertEqual(facts["obs"]["dev"], round(6.5 - 6.1, 2))
+        self.assertEqual(facts["tariffs"], {"2026-12-14": 96, "2026-12-15": 0})
+        self.assertEqual(facts["weather_source"], "weather.x (Source: Example)")
+
+    def test_fetch_tariff_entries_url_and_list_key(self):
+        import io
+        from datetime import date as d
+        seen = {}
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            seen["url"] = req.full_url
+            return Resp(json.dumps({"data": {"prices": [1, 2, 3]}}).encode())
+
+        old = runner.urllib.request.urlopen
+        runner.urllib.request.urlopen = fake_urlopen
+        try:
+            src = {"name": "x", "url": "https://tariffs.example/api?from={start}&to={end}&d={date}", "list_key": "data.prices"}
+            self.assertEqual(runner.fetch_tariff_entries(src, d(2026, 12, 15), self.TZ), 3)
+            self.assertEqual(
+                seen["url"],
+                "https://tariffs.example/api?from=2026-12-15T00%3A00%3A00%2B00%3A00&to=2026-12-16T00%3A00%3A00%2B00%3A00&d=2026-12-15",
+            )
+        finally:
+            runner.urllib.request.urlopen = old
+
+    def test_event_batching_quiet_hours_and_repeat_suppression(self):
+        from datetime import datetime as dt
+        ev_cfg = runner.DEFAULT_CONFIG["events"]
+        day = dt(2026, 12, 14, 14, 0, tzinfo=self.TZ).timestamp()
+        night = dt(2026, 12, 14, 23, 0, tzinfo=self.TZ).timestamp()
+        warn = {"type": "watchdog_anomaly", "data": {"severity": "warning", "dedup_key": "high_co2:bedroom"}}
+        crit = {"type": "watchdog_anomaly", "data": {"severity": "critical", "dedup_key": "high_co2:bedroom"}}
+        info = {"type": "watchdog_anomaly", "data": {"severity": "info", "dedup_key": "open_window:office"}}
+        state = {}
+        runner.intake_events([warn], state, ev_cfg, day, self.TZ)
+        self.assertEqual(state["pending"][0]["due"], day + 600)
+        runner.intake_events([warn], state, ev_cfg, day + 60, self.TZ)  # same key pending: merged
+        self.assertEqual(len(state["pending"]), 1)
+        runner.intake_events([crit], state, ev_cfg, day + 120, self.TZ)  # worse: upgraded, due sooner
+        self.assertEqual(state["pending"][0]["kind"], "critical")
+        self.assertEqual(state["pending"][0]["due"], day + 150)
+        state = {"handled_alerts": {"high_co2:bedroom": {"ts": day, "sev": "warning"}}}
+        runner.intake_events([warn], state, ev_cfg, day + 3600, self.TZ)  # handled 1 h ago: dropped
+        self.assertEqual(state.get("pending"), [])
+        runner.intake_events([crit], state, ev_cfg, day + 3600, self.TZ)  # but a worse one goes through
+        self.assertEqual(len(state["pending"]), 1)
+        state = {}
+        runner.intake_events([info, {"type": "state_changed", "entity_id": "x"}], state, ev_cfg, night, self.TZ)
+        morning = dt(2026, 12, 15, 6, 30, tzinfo=self.TZ).timestamp()
+        self.assertEqual(state["pending"][0]["due"], morning)  # info held until quiet hours end
+        self.assertEqual(state["pending"][1]["due"], night + 300)
+
+    def test_resolve_model(self):
+        opts = {"model": "gemini-pro-orchestrator-neon", "watchdog_model": "gemini-4-hydrogen-low"}
+        self.assertEqual(runner.resolve_model("plan", "claude_code", opts), "sonnet")
+        self.assertEqual(runner.resolve_model("light", "claude_code", opts), "haiku")
+        self.assertEqual(runner.resolve_model("opus", "claude_code", opts), "opus")
+        self.assertEqual(runner.resolve_model("plan", "antigravity", opts), "gemini-pro-orchestrator-neon")
+        self.assertEqual(runner.resolve_model("light", "antigravity", opts), "gemini-4-hydrogen-low")
+
+    def test_runner_step_runs_jobs_and_events(self):
+        from datetime import datetime as dt
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            jobs = {"timezone": "UTC", "jobs": [{"name": "evening", "cron": "15 18 * * *", "prompt": "Plan.", "model": "plan"}],
+                    "events": {"batch_seconds": {"warning": 0}}}
+            (tdp / "jobs.json").write_text(json.dumps(jobs))
+            (tdp / "options.json").write_text(json.dumps({"agent_profile": "claude_code"}))
+            queue = tdp / "queue.jsonl"
+            queue.write_text("")
+            calls = []
+
+            def fake_run_agent(profile, prompt, model, timeout_s, label, **kw):
+                calls.append((label, model, prompt))
+                return True, {"result": "done"}
+
+            patches = {"JOBS_PATH": tdp / "jobs.json", "OPTIONS_FILE": tdp / "options.json",
+                       "EVENT_QUEUE_PATH": queue, "STATE_DIR": tdp / "runner", "run_agent": fake_run_agent}
+            old = {k: getattr(runner, k) for k in patches}
+            try:
+                for k, v in patches.items():
+                    setattr(runner, k, v)
+                r = runner.Runner()
+                t = dt(2026, 12, 14, 18, 15, 5, tzinfo=self.TZ).timestamp()
+                r.step(t)  # cron due -> job runs
+                self.assertEqual(calls[0][0], "job evening")
+                self.assertEqual(calls[0][1], "sonnet")
+                self.assertIn("one-shot run", calls[0][2])
+                r.step(t + 15)  # same minute: not again
+                self.assertEqual(len(calls), 1)
+                with queue.open("a") as fh:
+                    fh.write(json.dumps({"type": "watchdog_anomaly", "data": {"severity": "warning", "dedup_key": "k"}}) + "\n")
+                r.step(t + 30)
+                self.assertEqual(calls[1][0], "events warning")
+                self.assertIn("Events (JSON)", calls[1][2])
+                self.assertIn("k", r.state["handled_alerts"])
+                self.assertEqual(r.state["pending"], [])
+            finally:
+                for k, v in old.items():
+                    setattr(runner, k, v)
 
 
 if __name__ == "__main__":

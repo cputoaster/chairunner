@@ -4,6 +4,15 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.1] - 2026-12-14
+
+### Added
+- **One-shot job runner (`runner_mode: jobs`, new default):** `runner.py` runs scheduled jobs from `/data/workspace/jobs.json` and debounced event batches each in a fresh `claude -p` / `agy -p` session instead of one ever-growing conversation (a day-old session re-read 300k+ tokens per call). Zero-token pre-checks skip jobs whose plan inputs (forecast temperature ±1 °C, sunshine, gusts, rain, observed vs forecast, solar forecast, plan age, configurable day-ahead tariff feeds) are unchanged. Events are batched by severity, held in quiet hours, and repeats already handled are dropped unless worse. New options `runner_mode` and `light_model`.
+- **`ha-api forecast` / bridge `GET /ha/forecast/<weather entity>`:** read-only `weather.get_forecasts`, allowed in shadow mode.
+- **Watchdog pre-gate:** room temperature changes in both directions judged against heating/cooling mode (`temp_with_mode_*`, `cooling_mode_entities`); heating valve switching no longer triggers; lasting conditions fire once; CO2/humidity thresholds with hysteresis; escalation cooldown is severity-aware (`cooldown_info_seconds`).
+- **Watchdog on Claude Code:** with `agent_profile: claude_code` the watchdog runs `claude -p` (no tools, no saved session, structured JSON output) instead of `agy`. A leftover `gemini-*` `watchdog_model` falls back to `haiku`. It runs from `/data/watchdog` so the workspace `CLAUDE.md` is not sent with every check.
+- **Claude Code session:** waits for `claude auth login` like the Antigravity profile and starts with `--remote-control chairunner`, so the session is reachable from claude.ai and the Claude app.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

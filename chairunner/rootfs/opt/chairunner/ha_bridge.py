@@ -222,6 +222,7 @@ class HABridgeApp:
         app.router.add_post("/ha/template", self.handle_template)
         app.router.add_post("/ha/stats", self.handle_stats)
         app.router.add_post("/ha/services/{domain}/{service}", self.handle_service)
+        app.router.add_get("/ha/forecast/{entity_id}", self.handle_forecast)
         app.router.add_post("/ha/events/{event_type}", self.handle_event)
         app.on_startup.append(self.on_startup)
         app.on_cleanup.append(self.on_cleanup)
@@ -362,6 +363,19 @@ class HABridgeApp:
             return web.json_response(
                 {"error": "ws_error", "detail": str(exc)}, status=502
             )
+
+    async def handle_forecast(self, request: web.Request) -> web.Response:
+        """Read-only weather.get_forecasts (returns data, changes nothing, so shadow mode allows it)."""
+        entity_id = request.match_info["entity_id"]
+        fc_type = request.query.get("type", "hourly")
+        if not entity_id.startswith("weather.") or fc_type not in ("hourly", "daily", "twice_daily"):
+            return web.json_response({"error": "invalid_request"}, status=400)
+        return await self._proxy_rest(
+            "POST",
+            "/services/weather/get_forecasts",
+            json_body={"entity_id": entity_id, "type": fc_type},
+            params={"return_response": "true"},
+        )
 
     async def handle_service(self, request: web.Request) -> web.Response:
         domain = request.match_info["domain"]

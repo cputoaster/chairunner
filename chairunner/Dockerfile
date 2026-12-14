@@ -35,7 +35,7 @@ RUN arch="$(uname -m)" \
 
 RUN python3 -m venv /opt/chairunner/venv \
     && /opt/chairunner/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/chairunner/venv/bin/pip install --no-cache-dir aiohttp
+    && /opt/chairunner/venv/bin/pip install --no-cache-dir aiohttp tzdata
 
 COPY rootfs/ /
 
@@ -46,6 +46,7 @@ RUN chmod +x \
     /opt/chairunner/ha_api.py \
     /opt/chairunner/wait_for_ha_event.py \
     /opt/chairunner/watchdog.py \
+    /opt/chairunner/runner.py \
     && ln -sfn /opt/chairunner/ha_api.py /usr/local/bin/ha-api \
     && ln -sfn /opt/chairunner/wait_for_ha_event.py /usr/local/bin/ha-wait-event
 

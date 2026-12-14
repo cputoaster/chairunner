@@ -32,6 +32,7 @@ EVENT_QUEUE_PATH = Path(os.environ.get("CHAIRUNNER_EVENT_QUEUE", "/data/events/q
 WATCHDOG_RULES_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_MD", "/data/workspace/WATCHDOG.md"))
 WATCHDOG_CONFIG_PATH = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CONFIG", "/data/workspace/watchdog.json"))
 WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
+WATCHDOG_CWD = Path(os.environ.get("CHAIRUNNER_WATCHDOG_CWD", "/data/watchdog"))
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 DEFAULT_COOLDOWN_SECONDS = 3600
@@ -149,10 +150,19 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         "enabled": True,
         "full_check_minutes": None,
         "temp_drop_domains": ["climate"],
+        # Room temperature changes, both directions. Against the room's mode (falling while heating or idle,
+        # rising while cooling) the low thresholds apply; in the direction the room is being driven (rising
+        # while heating, falling while cooling, or rising while idle) only changes beyond the tolerance count.
         "temp_drop_10m": -0.4,
         "temp_drop_30m": -0.8,
+        "temp_with_mode_10m": 0.6,
+        "temp_with_mode_30m": 1.2,
+        # Entities whose state "on" means the house is cooling (floor cooling uses the heating valves)
+        "cooling_mode_entities": [],
         "climate_overshoot_c": 1.0,
         "state_change_domains": ["cover", "lock", "switch"],
+        # Valve switching is normal heating/cooling; it is not a trigger on its own
+        "state_change_ignore_substrings": ["heating_valve"],
         "open_cover_exclude_substrings": ["awning", "blind", "shade", "shutter", "curtain"],
         "open_cover_cold_c": 12.0,
         "open_cover_night_start_hour": 22,
@@ -160,6 +170,8 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         "water_valve_on_minutes": 20,
         "safety_on_keywords": ["leak", "moisture", "smoke", "gas", "problem", "overheating"],
         "co2_thresholds": [1500.0, 2000.0],
+        # A threshold fires once; it re-arms only after the value falls this far below it
+        "co2_hysteresis": 150.0,
         "co2_spike_min": 1200.0,
         "co2_spike_10m": 250.0,
         "co2_spike_30m": 400.0,
@@ -167,6 +179,7 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         "humidity_low_threshold": 30.0,
         "humidity_spike_10m": 8.0,
         "humidity_spike_30m": 12.0,
+        "humidity_hysteresis": 3.0,
         "humidity_exclude_substrings": [
             "outdoor",
             "outside",
@@ -179,8 +192,12 @@ DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
         ],
         "ignore_entities": [],
     },
+    # Same dedup_key is not escalated again within the cooldown unless its severity rises
     "cooldown_seconds": DEFAULT_COOLDOWN_SECONDS,
+    "cooldown_info_seconds": 3 * DEFAULT_COOLDOWN_SECONDS,
 }
+
+SEVERITY_RANK = {"none": 0, "info": 1, "warning": 2, "critical": 3}
 
 RELEVANT_ATTR_KEYS = (
     "unit_of_measurement",
@@ -262,6 +279,59 @@ def fetch_states(bridge_url: str = BRIDGE_URL, timeout: float = 15.0) -> list[di
 
 def _resolve_agy_bin() -> str:
     return shutil.which("agy") or "/data/.local/bin/agy"
+
+
+def _resolve_claude_bin() -> str:
+    return shutil.which("claude") or "/data/.local/bin/claude"
+
+
+DEFAULT_MODELS = {"antigravity": "gemini-4-hydrogen-low", "claude_code": "haiku"}
+
+
+def resolve_watchdog_model(profile: str, configured: str | None) -> str:
+    """Pick the watchdog model; a Gemini name left over from Antigravity falls back to the profile default."""
+    default = DEFAULT_MODELS.get(profile, DEFAULT_MODELS["antigravity"])
+    model = (configured or "").strip()
+    if not model:
+        return default
+    if profile == "claude_code" and model.startswith("gemini-"):
+        return default
+    return model
+
+
+def build_cli_command(profile: str, prompt: str, model: str, schema_str: str) -> list[str]:
+    """One-shot, tool-less CLI call that returns a JSON envelope with structured_output."""
+    if profile == "claude_code":
+        return [
+            _resolve_claude_bin(),
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--output-format",
+            "json",
+            "--json-schema",
+            schema_str,
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+        ]
+    return [
+        _resolve_agy_bin(),
+        "-p",
+        prompt,
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--json-schema",
+        schema_str,
+        "--disable-slash-commands",
+        "--print-timeout",
+        "90s",
+    ]
 
 
 def extract_rule_entity_ids(rules_text: str) -> set[str]:
@@ -406,7 +476,7 @@ def build_snapshot(
         "entity_count": len(entities),
         "entities": entities,
     }
-    # Guard against Linux MAX_ARG_STRLEN when passing prompt to agy CLI
+    # Guard against Linux MAX_ARG_STRLEN when passing prompt to the AI CLI
     if len(json.dumps(snap, separators=(",", ":"))) > MAX_SNAPSHOT_BYTES:
         trimmed: list[dict[str, Any]] = []
         size = 64
@@ -433,8 +503,15 @@ def evaluate_pre_gate(
     full_check_minutes: int = DEFAULT_FULL_CHECK_MINUTES,
     local_hour: int | None = None,
     config: dict[str, Any] | None = None,
+    gate_state: dict[str, Any] | None = None,
+    cooling_active: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Zero-token pre-gate to skip LLM invocation during quiet intervals."""
+    """Zero-token pre-gate to skip LLM invocation during quiet intervals.
+
+    With gate_state (kept by the caller across cycles), conditions that persist (overshoot, open cover, valve on,
+    safety sensor, CO2/humidity above a threshold) fire once when they start and re-arm when they end, so a
+    lasting condition does not wake the AI every cycle (the periodic sweep still sees it).
+    """
     gate_cfg = (config or DEFAULT_WATCHDOG_CONFIG).get("pre_gate") or DEFAULT_WATCHDOG_CONFIG["pre_gate"]
     if not gate_cfg.get("enabled", True):
         return True, ["pre_gate_disabled"]
@@ -451,6 +528,12 @@ def evaluate_pre_gate(
     temp_drop_domains = {str(d).lower() for d in (gate_cfg.get("temp_drop_domains") or ["climate"])}
     temp_drop_10m = float(gate_cfg.get("temp_drop_10m", -0.4))
     temp_drop_30m = float(gate_cfg.get("temp_drop_30m", -0.8))
+    against_10m, against_30m = abs(temp_drop_10m), abs(temp_drop_30m)
+    with_10m = float(gate_cfg.get("temp_with_mode_10m", 0.6))
+    with_30m = float(gate_cfg.get("temp_with_mode_30m", 1.2))
+    sc_ignore = tuple(str(s).lower() for s in (gate_cfg.get("state_change_ignore_substrings") or []))
+    co2_hyst = float(gate_cfg.get("co2_hysteresis", 150.0))
+    hum_hyst = float(gate_cfg.get("humidity_hysteresis", 3.0))
     overshoot_c = float(gate_cfg.get("climate_overshoot_c", 1.0))
     state_change_domains = {str(d).lower() for d in (gate_cfg.get("state_change_domains") or ["cover", "lock", "switch"])}
     cover_excl = tuple(str(s).lower() for s in (gate_cfg.get("open_cover_exclude_substrings") or []))
@@ -482,6 +565,31 @@ def evaluate_pre_gate(
     is_night = hour >= night_start or hour < night_end
 
     reasons: list[str] = []
+    latches: dict[str, Any] | None = None
+    if gate_state is not None:
+        latches = gate_state.setdefault("latches", {})
+
+    def edge(key: str, active: bool, reason: str) -> None:
+        """Level-triggered without gate_state; with it, fire on the rising edge only."""
+        if latches is None:
+            if active:
+                reasons.append(reason)
+            return
+        if active and not latches.get(key):
+            latches[key] = True
+            reasons.append(reason)
+        elif not active and latches.get(key):
+            latches.pop(key, None)
+
+    def room_valve_on(room_prefix: str) -> bool:
+        return any(
+            v_id.startswith("switch.")
+            and "heating_valve" in v_id
+            and room_prefix in v_id
+            and str(v_entry.get("state", "")).lower() == "on"
+            for v_id, v_entry in entity_map.items()
+        )
+
     for entry in entities:
         eid = str(entry.get("entity_id", ""))
         lower = eid.lower()
@@ -495,72 +603,109 @@ def evaluate_pre_gate(
         d10 = entry.get("delta_10m")
         d30 = entry.get("delta_30m")
 
+        room_mode = "idle"
+        if domain == "climate":
+            hvac_action = str(attrs.get("hvac_action", "")).lower()
+            room_prefix = lower.removeprefix("climate.").removesuffix("_thermostat")
+            driven = hvac_action in ("heating", "cooling") or room_valve_on(room_prefix)
+            if hvac_action == "cooling" or (driven and cooling_active):
+                room_mode = "cooling"
+            elif driven:
+                room_mode = "heating"
+
         if domain in temp_drop_domains:
-            if (d10 is not None and d10 <= temp_drop_10m) or (d30 is not None and d30 <= temp_drop_30m):
-                reasons.append(f"temp_drop:{eid}(10m={d10},30m={d30})")
+            # Direction the room is being driven: rising while heating (or idle: sun, people), falling while cooling
+            expected = -1.0 if room_mode == "cooling" else 1.0
+            for window, delta, lim_against, lim_with in (
+                ("10m", d10, against_10m, with_10m),
+                ("30m", d30, against_30m, with_30m),
+            ):
+                if delta is None:
+                    continue
+                along = delta * expected
+                if along <= -lim_against:
+                    kind = "temp_drop" if delta < 0 else "temp_rise"
+                    reasons.append(f"{kind}:{eid}({room_mode},10m={d10},30m={d30})")
+                    break
+                if along >= lim_with:
+                    kind = "temp_rise_fast" if delta > 0 else "temp_drop_fast"
+                    reasons.append(f"{kind}:{eid}({room_mode},10m={d10},30m={d30})")
+                    break
 
         if domain == "climate":
             cur_t = _try_float(attrs.get("current_temperature"))
             tgt_t = _try_float(attrs.get("temperature"))
-            if cur_t is not None and tgt_t is not None and (cur_t - tgt_t) >= overshoot_c:
-                hvac_action = str(attrs.get("hvac_action", "")).lower()
-                room_prefix = lower.removeprefix("climate.").removesuffix("_thermostat")
-                valve_on = any(
-                    v_id.startswith("switch.")
-                    and "heating_valve" in v_id
-                    and room_prefix in v_id
-                    and str(v_entry.get("state", "")).lower() == "on"
-                    for v_id, v_entry in entity_map.items()
-                )
-                if hvac_action == "heating" or valve_on:
-                    reasons.append(f"overshoot:{eid}")
+            if cur_t is not None and tgt_t is not None:
+                over = room_mode == "heating" and (cur_t - tgt_t) >= overshoot_c
+                under = room_mode == "cooling" and (tgt_t - cur_t) >= overshoot_c
+                edge(f"overshoot:{eid}", over, f"overshoot:{eid}")
+                edge(f"undershoot:{eid}", under, f"undershoot:{eid}")
 
         if eid in prev_states:
             prev = prev_states[eid]
-            if domain in state_change_domains and prev != state:
+            if domain in state_change_domains and prev != state and not any(tok in lower for tok in sc_ignore):
                 reasons.append(f"state_change:{eid}:{prev}->{state}")
             if prev.lower() != "unavailable" and state_lower == "unavailable":
                 reasons.append(f"became_unavailable:{eid}")
 
-        if domain == "cover" and not any(tok in lower for tok in cover_excl) and state_lower == "open":
-            if is_night or outdoor_cold:
-                reasons.append(f"open_cover:{eid}")
+        if domain == "cover" and not any(tok in lower for tok in cover_excl):
+            edge(f"open_cover:{eid}", state_lower == "open" and (is_night or outdoor_cold), f"open_cover:{eid}")
 
-        if (
-            domain == "switch"
-            and "heating_valve" not in lower
-            and ("water" in lower or "valve" in lower)
-            and state_lower == "on"
-        ):
+        if domain == "switch" and "heating_valve" not in lower and ("water" in lower or "valve" in lower):
             changed_ts = _parse_iso_ts(entry.get("last_changed"))
-            if changed_ts is not None and (ts - changed_ts) >= water_valve_min * 60:
-                reasons.append(f"valve_on_long:{eid}")
+            on_long = (
+                state_lower == "on" and changed_ts is not None and (ts - changed_ts) >= water_valve_min * 60
+            )
+            edge(f"valve_on_long:{eid}", on_long, f"valve_on_long:{eid}")
 
-        if domain == "binary_sensor" and state_lower == "on":
-            if any(tok in lower for tok in safety_kw):
-                reasons.append(f"safety_on:{eid}")
+        if domain == "binary_sensor" and any(tok in lower for tok in safety_kw):
+            edge(f"safety_on:{eid}", state_lower == "on", f"safety_on:{eid}")
 
         if domain == "sensor" and ("carbon_dioxide" in lower or "co2" in lower):
             cur_v = _try_float(state)
             prev_v = _try_float(prev_states.get(eid))
             if cur_v is not None:
-                if prev_v is not None and any(prev_v < t <= cur_v for t in co2_thresholds):
-                    reasons.append(f"co2_crossed:{eid}={cur_v:.0f}")
-                if cur_v >= co2_spike_min and (
+                for t in co2_thresholds:
+                    if latches is None:
+                        if prev_v is not None and prev_v < t <= cur_v:
+                            reasons.append(f"co2_crossed:{eid}={cur_v:.0f}")
+                        continue
+                    key = f"co2:{eid}:{t:.0f}"
+                    if cur_v >= t and not latches.get(key):
+                        latches[key] = True
+                        reasons.append(f"co2_crossed:{eid}={cur_v:.0f}")
+                    elif cur_v < t - co2_hyst:
+                        latches.pop(key, None)
+                spiking = cur_v >= co2_spike_min and (
                     (d10 is not None and d10 >= co2_spike_10m) or (d30 is not None and d30 >= co2_spike_30m)
-                ):
-                    reasons.append(f"co2_spike:{eid}={cur_v:.0f}(10m={d10},30m={d30})")
+                )
+                edge(f"co2_spike:{eid}", spiking, f"co2_spike:{eid}={cur_v:.0f}(10m={d10},30m={d30})")
 
         if domain == "sensor" and "humidity" in lower and not any(tok in lower for tok in hum_excl):
             cur_v = _try_float(state)
             prev_v = _try_float(prev_states.get(eid))
             if cur_v is not None:
-                if prev_v is not None and any(prev_v < t <= cur_v for t in hum_high_thresholds):
-                    reasons.append(f"humidity_high:{eid}={cur_v:.1f}%")
-                if prev_v is not None and prev_v > hum_low_threshold >= cur_v:
-                    reasons.append(f"humidity_low:{eid}={cur_v:.1f}%")
-                if (d10 is not None and d10 >= hum_spike_10m) or (d30 is not None and d30 >= hum_spike_30m):
-                    reasons.append(f"humidity_spike:{eid}={cur_v:.1f}%(10m={d10},30m={d30})")
+                if latches is None:
+                    if prev_v is not None and any(prev_v < t <= cur_v for t in hum_high_thresholds):
+                        reasons.append(f"humidity_high:{eid}={cur_v:.1f}%")
+                    if prev_v is not None and prev_v > hum_low_threshold >= cur_v:
+                        reasons.append(f"humidity_low:{eid}={cur_v:.1f}%")
+                else:
+                    for t in hum_high_thresholds:
+                        key = f"hum_high:{eid}:{t:.0f}"
+                        if cur_v >= t and not latches.get(key):
+                            latches[key] = True
+                            reasons.append(f"humidity_high:{eid}={cur_v:.1f}%")
+                        elif cur_v < t - hum_hyst:
+                            latches.pop(key, None)
+                    key = f"hum_low:{eid}"
+                    if cur_v <= hum_low_threshold and not latches.get(key):
+                        latches[key] = True
+                        reasons.append(f"humidity_low:{eid}={cur_v:.1f}%")
+                    elif cur_v > hum_low_threshold + hum_hyst:
+                        latches.pop(key, None)
+                spiking = (d10 is not None and d10 >= hum_spike_10m) or (d30 is not None and d30 >= hum_spike_30m)
+                edge(f"hum_spike:{eid}", spiking, f"humidity_spike:{eid}={cur_v:.1f}%(10m={d10},30m={d30})")
 
     if effective_full_min > 0 and last_ai_check_ts is not None and (ts - last_ai_check_ts) >= effective_full_min * 60:
         reasons.append(f"periodic_sweep:{effective_full_min}m")
@@ -595,6 +740,7 @@ def build_prompt(
 
 
 def parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse the JSON envelope of `agy -p` or `claude -p` (both carry structured_output)."""
     raw = raw_stdout.strip()
     if not raw:
         return None, None
@@ -611,7 +757,7 @@ def parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None
     if isinstance(structured, dict):
         return structured, conv_id
 
-    response_text = envelope.get("response")
+    response_text = envelope.get("response") or envelope.get("result")
     if isinstance(response_text, str) and response_text.strip():
         try:
             parsed = json.loads(response_text)
@@ -646,8 +792,14 @@ def should_escalate(
     last_seen: dict[str, float],
     now: float | None = None,
     cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
+    last_severity: dict[str, str] | None = None,
+    cooldown_info_seconds: int | None = None,
 ) -> bool:
-    """Return True if result represents a non-duplicate anomaly and record dedup timestamp."""
+    """Return True if result represents a non-duplicate anomaly and record dedup timestamp.
+
+    With last_severity, a repeat of the same dedup_key inside the cooldown still escalates when its severity
+    rose (warning -> critical); info findings use the longer cooldown_info_seconds.
+    """
     if not isinstance(result, dict) or not result.get("anomaly"):
         return False
     severity = str(result.get("severity", "none")).lower()
@@ -660,14 +812,23 @@ def should_escalate(
         entities = ",".join(sorted(str(e) for e in (result.get("entities") or [])))
         dedup_key = f"{severity}:{entities or result.get('title', 'anomaly')}"
 
+    window = cooldown_seconds
+    if severity == "info" and cooldown_info_seconds is not None:
+        window = cooldown_info_seconds
     prev_ts = last_seen.get(dedup_key)
-    if prev_ts is not None and (ts - prev_ts) < cooldown_seconds:
-        return False
+    if prev_ts is not None and (ts - prev_ts) < window:
+        prev_sev = (last_severity or {}).get(dedup_key, "critical")
+        if last_severity is None or SEVERITY_RANK.get(severity, 0) <= SEVERITY_RANK.get(prev_sev, 0):
+            return False
 
     last_seen[dedup_key] = ts
+    if last_severity is not None:
+        last_severity[dedup_key] = severity
     cutoff = ts - 86400
     for k in [k for k, v in last_seen.items() if v < cutoff]:
         del last_seen[k]
+        if last_severity is not None:
+            last_severity.pop(k, None)
     return True
 
 
@@ -703,6 +864,8 @@ def run_once(
     full_check_minutes: int = DEFAULT_FULL_CHECK_MINUTES,
     force_ai: bool = False,
     config: dict[str, Any] | None = None,
+    profile: str = "antigravity",
+    gate_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     cfg = config if config is not None else load_watchdog_config()
@@ -717,6 +880,10 @@ def run_once(
     history.append((now, _numeric_readings(states)))
 
     tracked_prev = prev_states if prev_states is not None else {}
+    cooling_ids = {str(e) for e in ((cfg.get("pre_gate") or {}).get("cooling_mode_entities") or [])}
+    cooling_active = any(
+        str(st.get("entity_id")) in cooling_ids and str(st.get("state", "")).lower() == "on" for st in states
+    )
     should_call_ai, reasons = evaluate_pre_gate(
         snapshot,
         tracked_prev,
@@ -724,6 +891,8 @@ def run_once(
         now=now,
         full_check_minutes=full_check_minutes,
         config=cfg,
+        gate_state=gate_state,
+        cooling_active=cooling_active,
     )
     if prev_states is not None:
         prev_states.clear()
@@ -745,23 +914,15 @@ def run_once(
 
     prompt = build_prompt(snapshot, rules_text, pre_gate_reasons=reasons)
     schema_str = json.dumps(WATCHDOG_JSON_SCHEMA, separators=(",", ":"))
-    cwd = str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None
+    # Claude Code would load CLAUDE.md (= AGENTS.md) from the workspace into every check; keep it out
+    if profile == "claude_code":
+        cwd = str(WATCHDOG_CWD)
+        WATCHDOG_CWD.mkdir(parents=True, exist_ok=True)
+    else:
+        cwd = str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None
 
     proc = subprocess.run(
-        [
-            _resolve_agy_bin(),
-            "-p",
-            prompt,
-            "--model",
-            model,
-            "--output-format",
-            "json",
-            "--json-schema",
-            schema_str,
-            "--disable-slash-commands",
-            "--print-timeout",
-            "90s",
-        ],
+        build_cli_command(profile, prompt, model, schema_str),
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -770,15 +931,28 @@ def run_once(
     )
 
     result, conv_id = parse_agy_output(proc.stdout)
-    cleanup_conversation(conv_id)
+    if profile == "claude_code":
+        conv_id = None  # --no-session-persistence: nothing to clean up
+    else:
+        cleanup_conversation(conv_id)
 
     if proc.returncode != 0 or result is None:
+        cli = "claude" if profile == "claude_code" else "agy"
         raise RuntimeError(
-            f"agy watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
+            f"{cli} watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
         )
 
     cooldown = int(cfg.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS))
-    escalate = should_escalate(result, last_seen, now=now, cooldown_seconds=cooldown)
+    cooldown_info = int(cfg.get("cooldown_info_seconds", 3 * cooldown))
+    sev_state = gate_state.setdefault("last_severity", {}) if gate_state is not None else None
+    escalate = should_escalate(
+        result,
+        last_seen,
+        now=now,
+        cooldown_seconds=cooldown,
+        last_severity=sev_state,
+        cooldown_info_seconds=cooldown_info,
+    )
     if escalate and not dry_run:
         append_anomaly_event(result, now=now)
 
@@ -809,11 +983,13 @@ def main(argv: list[str] | None = None) -> int:
         full_check_minutes = int(opts["watchdog_full_check_minutes"])
     else:
         full_check_minutes = DEFAULT_FULL_CHECK_MINUTES
-    model = args.model or str(opts.get("watchdog_model") or "gemini-4-hydrogen-low").strip() or "gemini-4-hydrogen-low"
+    profile = str(opts.get("agent_profile") or "antigravity").strip()
+    model = args.model or resolve_watchdog_model(profile, opts.get("watchdog_model"))
 
     history: deque[tuple[float, dict[str, float]]] = deque(maxlen=MAX_RING_ENTRIES)
     last_seen: dict[str, float] = {}
     prev_states: dict[str, str] = {}
+    gate_state: dict[str, Any] = {}
 
     if args.once:
         outcome = run_once(
@@ -825,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
             last_ai_check_ts=time.time(),
             full_check_minutes=full_check_minutes,
             force_ai=not args.respect_pre_gate,
+            profile=profile,
         )
         print(json.dumps(outcome, indent=2))
         return 0
@@ -835,7 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
 
     last_ai_check_ts = time.time()
     print(
-        f"watchdog: started (interval={interval_min}m, full_check={full_check_minutes}m, model={model})",
+        f"watchdog: started (profile={profile}, interval={interval_min}m, full_check={full_check_minutes}m, model={model})",
         flush=True,
     )
     # Initial delay so HA bridge and main agent session finish booting first
@@ -852,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
                 last_ai_check_ts=last_ai_check_ts,
                 full_check_minutes=full_check_minutes,
                 force_ai=False,
+                profile=profile,
+                gate_state=gate_state,
             )
             if outcome["ai_called"]:
                 last_ai_check_ts = time.time()

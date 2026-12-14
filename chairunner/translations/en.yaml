@@ -9,7 +9,21 @@ configuration:
     description: >-
       Model slug passed to the CLI (e.g. gemini-pro-orchestrator-neon for
       Antigravity, or a Claude model alias for Claude Code). Leave blank for
-      CLI default.
+      CLI default. In runner_mode jobs this is the "plan" model (Claude Code
+      default: sonnet).
+  light_model:
+    name: Light Model
+    description: >-
+      Cheaper model for jobs marked "light" in jobs.json (frequent checks).
+      Default: haiku for Claude Code, the watchdog model for Antigravity.
+  runner_mode:
+    name: Runner Mode
+    description: >-
+      jobs (default): scheduled jobs (/data/workspace/jobs.json) and Home
+      Assistant events each run in a fresh one-shot AI session, so no
+      conversation grows without bound; the tmux session stays idle for you.
+      session: one long-lived agent session that runs ha-wait-event and its
+      own schedules (uses far more quota as its context grows).
   agent_command:
     name: Custom Agent Command
     description: >-
@@ -87,7 +101,7 @@ configuration:
     name: Stateless Watchdog Model
     description: >-
       Fast model used by the periodic stateless watchdog (default:
-      gemini-4-hydrogen-low).
+      gemini-4-hydrogen-low for Antigravity, haiku for Claude Code).
   resume_on_restart:
     name: Resume Previous Session on Restart
     description: >-

@@ -1,0 +1,17 @@
+{
+  "job_timeout_minutes": 15,
+  "jobs": [],
+  "events": {
+    "batch_seconds": {
+      "chairunner_trigger": 0,
+      "critical": 30,
+      "warning": 600,
+      "info": 3600,
+      "state_changed": 300
+    },
+    "quiet_hours": {"start": "22:30", "end": "06:30", "hold": ["info"]},
+    "repeat_suppress_minutes": 180,
+    "model": "plan"
+  },
+  "precheck": {}
+}

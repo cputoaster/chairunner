@@ -22,18 +22,28 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 
-## Reactive Event Loop (`ha-wait-event`)
+## How You Are Run
 
-1. Always keep `ha-wait-event` running as a background command (so it does not block interactive chat).
-2. When `ha-wait-event` exits:
-   - Read the JSON payload (`{"events": [...], "count": N}` or `{"timeout": true}`).
-   - If `events` is non-empty, inspect relevant states/history via `ha-api`, append your analysis or shadow recommendation to `/data/workspace/shadow_log.jsonl`, and notify (via `ha-api notify` or an allowed `notify` service) only if something is actionable.
-   - If an event has `type == "watchdog_anomaly"`, verify the finding against current HA states/history before alerting the user so false positives are filtered out.
-   - Immediately re-arm `ha-wait-event` in the background.
+- **Runner mode `jobs` (default):** the ChaiRunner runner (`runner.py`) starts a fresh one-shot session for each
+  scheduled job in `/data/workspace/jobs.json` and for each batch of Home Assistant events. Do the task in the prompt,
+  then finish. Do not start `ha-wait-event`, `/schedule` jobs, timers or background loops; you remember nothing
+  between runs except the workspace files. An interactive session may also be open for the user.
+- **Runner mode `session`:** one long-lived session. Keep `ha-wait-event` running as a background command and restore
+  the recurring jobs listed in `schedules.md` with `/schedule` (`IsDaemon: true`) at startup.
+
+## Handling Events
+
+Events come as JSON (`{"events": [...]}` from `ha-wait-event`, or in the runner's prompt):
+- Inspect relevant states/history via `ha-api`, append your analysis or shadow recommendation to
+  `/data/workspace/shadow_log.jsonl`, and notify (via `ha-api notify` or an allowed `notify` service) only if
+  something is actionable.
+- If an event has `type == "watchdog_anomaly"`, verify the finding against current HA states/history before alerting
+  the user so false positives are filtered out. Do not repeat a notification for the same thing unless it got worse.
+- In `session` mode, immediately re-arm `ha-wait-event` in the background.
 
 ## Schedules & Memory
 
 - Check `HOME.md` in `/data/workspace/` if present for household-specific device context and preferences.
 - If `watchdog_interval_minutes > 0` is configured, create `/data/workspace/WATCHDOG.md` with natural-language anomaly/ignore rules and optional `/data/workspace/watchdog.json` for local entity filters, exclusions, and pre-gate thresholds (both are live-reloaded on every poll cycle without restarting the add-on).
-- Keep `/data/workspace/schedules.md` as the source of truth for recurring `/schedule` jobs (`IsDaemon: true`), and re-register them at startup.
-- Store durable findings, model fits, and plan-vs-actual audits under `/data/workspace/memory/` so context stays lean across `/compact` or restarts.
+- Recurring jobs: `jobs.json` (runner mode `jobs`; cron, prompt, model, optional pre-check) or `schedules.md` (session mode).
+- Store durable findings, model fits, and plan-vs-actual audits under `/data/workspace/memory/` so the next run (a fresh session) can pick them up.

@@ -79,6 +79,10 @@ def main(argv: list[str] | None = None) -> int:
     p_notify.add_argument("--message", required=True)
     p_notify.add_argument("--id", dest="notification_id")
 
+    p_fc = sub.add_parser("forecast", help="Weather forecast (read-only weather.get_forecasts)")
+    p_fc.add_argument("entity_id")
+    p_fc.add_argument("--type", dest="fc_type", default="hourly", choices=["hourly", "daily", "twice_daily"])
+
     p_svc = sub.add_parser("call-service", help="Call a Home Assistant service (subject to shadow mode)")
     p_svc.add_argument("domain")
     p_svc.add_argument("service")
@@ -95,6 +99,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "ping":
         return _print_result(*_request("GET", "/ha/ping"))
+
+    if args.cmd == "forecast":
+        path = f"/ha/forecast/{urllib.parse.quote(args.entity_id)}?type={args.fc_type}"
+        return _print_result(*_request("GET", path))
 
     if args.cmd == "get":
         status, raw = _request("GET", f"/ha/states/{urllib.parse.quote(args.entity_id)}")

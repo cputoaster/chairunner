@@ -28,6 +28,7 @@ opt_str() {
 }
 
 AGENT_PROFILE="$(opt_str agent_profile antigravity)"
+RUNNER_MODE="$(opt_str runner_mode jobs)"
 WATCHDOG_INTERVAL="$(opt_str watchdog_interval_minutes 0)"
 CUSTOM_INSTALL_CMD="$(opt_str custom_install_command '')"
 LOCAL_LLM_URL="$(opt_str local_llm_base_url '')"
@@ -86,6 +87,7 @@ if [ ! -f "$AGY_SETTINGS" ]; then
       "command(ha-api history)",
       "command(ha-api stats)",
       "command(ha-api template)",
+      "command(ha-api forecast)",
       "command(ha-api notify)",
       "command(ha-api fire-event)",
       "command(ha-api call-service)",
@@ -113,6 +115,7 @@ if [ ! -f "$CLAUDE_SETTINGS" ]; then
       "Bash(ha-api history*)",
       "Bash(ha-api stats*)",
       "Bash(ha-api template*)",
+      "Bash(ha-api forecast*)",
       "Bash(ha-api notify*)",
       "Bash(ha-api fire-event*)",
       "Bash(ha-api call-service*)",
@@ -126,6 +129,27 @@ if [ ! -f "$CLAUDE_SETTINGS" ]; then
 }
 EOF
 fi
+
+# 3b. Add allowlist entries introduced by newer versions to existing settings (never removes anything)
+python3 - "$AGY_SETTINGS" "$CLAUDE_SETTINGS" <<'PY' || echo "[ChaiRunner] could not update CLI allowlists" >&2
+import json, sys
+wanted = {
+    sys.argv[1]: ["command(ha-api forecast)"],
+    sys.argv[2]: ["Bash(ha-api forecast*)"],
+}
+for path, entries in wanted.items():
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        continue
+    allow = data.setdefault("permissions", {}).setdefault("allow", [])
+    missing = [e for e in entries if e not in allow]
+    if missing:
+        allow.extend(missing)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+PY
 
 # 4. Generate OpenCode local LLM config whenever base URL and model are set
 if [ -n "$LOCAL_LLM_URL" ] && [ -n "$LOCAL_LLM_MODEL" ]; then
@@ -143,6 +167,9 @@ if [ ! -f /data/workspace/AGENTS.md ]; then
 fi
 if [ ! -f /data/workspace/schedules.md ]; then
     cp /opt/chairunner/workspace_seed/schedules.md /data/workspace/schedules.md
+fi
+if [ ! -f /data/workspace/jobs.json ]; then
+    cp /opt/chairunner/workspace_seed/jobs.json /data/workspace/jobs.json
 fi
 ln -sfn AGENTS.md /data/workspace/CLAUDE.md
 ln -sfn AGENTS.md /data/workspace/GEMINI.md
@@ -181,13 +208,32 @@ if [ -f "$OPTIONS_FILE" ]; then
     done < <(jq -r '.extra_env[]? // empty' "$OPTIONS_FILE")
 fi
 
-# 7b. Optional stateless anomaly watchdog (Antigravity profile only)
-if [ "$AGENT_PROFILE" = "antigravity" ] && [ "${WATCHDOG_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
-    if command -v agy >/dev/null 2>&1; then
+# 7b. Optional stateless anomaly watchdog (Antigravity or Claude Code profile)
+if [ "${WATCHDOG_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
+    case "$AGENT_PROFILE" in
+        antigravity) WATCHDOG_CLI=agy ;;
+        claude_code) WATCHDOG_CLI=claude ;;
+        *) WATCHDOG_CLI="" ;;
+    esac
+    if [ -z "$WATCHDOG_CLI" ]; then
+        echo "[chairunner] watchdog needs agent_profile antigravity or claude_code; skipping watchdog." >&2
+    elif command -v "$WATCHDOG_CLI" >/dev/null 2>&1; then
         /opt/chairunner/watchdog.py &
     else
-        echo "[chairunner] WATCHDOG_INTERVAL=$WATCHDOG_INTERVAL set, but agy CLI not found; skipping watchdog." >&2
+        echo "[chairunner] WATCHDOG_INTERVAL=$WATCHDOG_INTERVAL set, but $WATCHDOG_CLI CLI not found; skipping watchdog." >&2
     fi
+fi
+
+# 7c. Job runner (runner_mode: jobs): a fresh one-shot AI session per scheduled job / event batch
+if [ "$RUNNER_MODE" = "jobs" ]; then
+    case "$AGENT_PROFILE" in
+        antigravity|claude_code)
+            /opt/chairunner/runner.py &
+            ;;
+        *)
+            echo "[chairunner] runner_mode=jobs needs agent_profile antigravity or claude_code; runner not started." >&2
+            ;;
+    esac
 fi
 
 # 8. Start detached tmux session hosting the configured AI CLI
