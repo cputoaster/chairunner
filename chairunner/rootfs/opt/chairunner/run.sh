@@ -255,10 +255,20 @@ if ! tmux has-session -t chairunner 2>/dev/null; then
     tmux set-option -t chairunner -g history-limit 20000
 fi
 
-# 9. Attach HA Ingress web terminal (ttyd) to the tmux session
+# 9. Web terminal (ttyd) on loopback under /terminal, attached to the tmux session; restarted if it exits
 TTYD_WRITABLE_FLAG=""
 if ttyd --help 2>&1 | grep -q -- "-W"; then
     TTYD_WRITABLE_FLAG="-W"
 fi
-echo "[ChaiRunner] Starting ttyd on port 7681..."
-exec ttyd $TTYD_WRITABLE_FLAG -p 7681 -t fontSize=14 tmux attach -t chairunner
+echo "[ChaiRunner] Starting ttyd on 127.0.0.1:7682 (/terminal)..."
+(
+    while true; do
+        ttyd $TTYD_WRITABLE_FLAG -i lo -p 7682 -b /terminal -t fontSize=14 tmux attach -t chairunner
+        echo "[ChaiRunner] ttyd exited; restarting in 2s" >&2
+        sleep 2
+    done
+) &
+
+# 10. Sidebar panel (Ingress port 7681): Activity view + proxy to the terminal
+echo "[ChaiRunner] Starting panel on port 7681..."
+exec /opt/chairunner/panel.py

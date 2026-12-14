@@ -47,6 +47,7 @@ RUN chmod +x \
     /opt/chairunner/wait_for_ha_event.py \
     /opt/chairunner/watchdog.py \
     /opt/chairunner/runner.py \
+    /opt/chairunner/panel.py \
     && ln -sfn /opt/chairunner/ha_api.py /usr/local/bin/ha-api \
     && ln -sfn /opt/chairunner/wait_for_ha_event.py /usr/local/bin/ha-wait-event \
     && printf '#!/bin/sh\nexec /opt/chairunner/runner.py add-followup "$@"\n' > /usr/local/bin/ha-followup \

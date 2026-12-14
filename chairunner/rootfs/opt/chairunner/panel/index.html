@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChaiRunner</title>
+<style>
+  :root {
+    --bg: #fafafa; --fg: #1f2328; --muted: #656d76; --card: #ffffff; --line: #d8dee4;
+    --ok: #1a7f37; --warn: #9a6700; --crit: #cf222e; --info: #0969da; --chip: #eef1f4; --code: #f3f5f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418; --fg: #e6edf3; --muted: #8d96a0; --card: #181c21; --line: #2d333b;
+      --ok: #3fb950; --warn: #d29922; --crit: #f85149; --info: #58a6ff; --chip: #262c34; --code: #0d1117;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; gap: 4px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header button.tab { border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600;
+    padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  header button.tab.active { color: var(--fg); background: var(--chip); }
+  header .spacer { flex: 1; }
+  #terminal { display: none; position: absolute; top: 45px; left: 0; right: 0; bottom: 0; }
+  #terminal iframe { width: 100%; height: 100%; border: 0; background: #000; }
+  #activity { max-width: 1100px; margin: 0 auto; padding: 12px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; color: var(--muted); margin-bottom: 10px; }
+  .filters label { cursor: pointer; user-select: none; }
+  .filters input[type=search] { flex: 1; min-width: 180px; padding: 5px 8px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
+  .day { margin: 18px 0 6px; font-weight: 600; color: var(--muted); }
+  .entry { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--line);
+    border-radius: 6px; margin: 6px 0; }
+  .entry.k-anomaly { border-left-color: var(--warn); }
+  .entry.sev-critical { border-left-color: var(--crit); }
+  .entry.k-job, .entry.k-events { border-left-color: var(--info); }
+  .entry.failed, .entry.k-error { border-left-color: var(--crit); }
+  .entry.acted { border-left-color: var(--ok); }
+  .row { display: flex; gap: 10px; align-items: baseline; padding: 7px 10px; cursor: pointer; }
+  .time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .src { font-size: 12px; padding: 1px 6px; border-radius: 10px; background: var(--chip); color: var(--muted); white-space: nowrap; }
+  .headline { flex: 1; min-width: 0; }
+  .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .details { display: none; padding: 4px 12px 12px; border-top: 1px solid var(--line); }
+  .entry.open .details { display: block; }
+  .details h4 { margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .details p { margin: 4px 0; white-space: pre-wrap; }
+  .details ul { margin: 4px 0; padding-left: 18px; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 4px 0;
+    overflow: auto; max-height: 360px; white-space: pre-wrap; word-break: break-word; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+  .action { border-left: 3px solid var(--ok); padding-left: 8px; margin: 4px 0; }
+  .action.err { border-left-color: var(--crit); }
+  .step { margin: 6px 0; }
+  .step .label { font-size: 12px; color: var(--muted); }
+  details > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  button.more { display: block; margin: 14px auto; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+  .empty { color: var(--muted); text-align: center; padding: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <button class="tab active" data-tab="activity">Activity</button>
+  <button class="tab" data-tab="terminal">Terminal</button>
+  <span class="spacer"></span>
+  <span class="meta" id="status"></span>
+</header>
+
+<section id="activity">
+  <div class="filters">
+    <label><input type="checkbox" id="f-runs" checked> AI runs</label>
+    <label><input type="checkbox" id="f-checks" checked> Watchdog AI checks</label>
+    <label><input type="checkbox" id="f-skips" checked> Skipped / dropped</label>
+    <label><input type="checkbox" id="f-quiet"> Quiet checks</label>
+    <input type="search" id="f-text" placeholder="Search (room, entity, text)">
+  </div>
+  <div id="list"></div>
+  <button class="more" id="more">Older</button>
+</section>
+
+<section id="terminal"></section>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+let entries = [];
+let oldest = null;
+const opened = new Set();
+
+function tab(name) {
+  document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  $("#activity").style.display = name === "activity" ? "block" : "none";
+  $("#terminal").style.display = name === "terminal" ? "block" : "none";
+  if (name === "terminal" && !$("#terminal iframe")) {
+    $("#terminal").innerHTML = '<iframe src="terminal/" title="Terminal"></iframe>';
+  }
+}
+document.querySelectorAll("button.tab").forEach((b) => b.addEventListener("click", () => tab(b.dataset.tab)));
+
+function visible(e) {
+  const k = e.kind;
+  if (k === "quiet") { if (!$("#f-quiet").checked) return false; }
+  else if (e.source === "watchdog" && (k === "check" || k === "anomaly" || k === "error")) { if (!$("#f-checks").checked) return false; }
+  else if (k === "skipped" || k === "suppressed") { if (!$("#f-skips").checked) return false; }
+  else if (!$("#f-runs").checked) return false;
+  const q = $("#f-text").value.trim().toLowerCase();
+  return !q || JSON.stringify(e).toLowerCase().includes(q);
+}
+
+function fmtTime(e) {
+  const d = new Date((e.epoch || 0) * 1000);
+  return d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
+}
+function fmtDay(e) {
+  return new Date((e.epoch || 0) * 1000).toLocaleDateString([], {weekday: "long", day: "numeric", month: "long"});
+}
+function sourceLabel(e) {
+  if (e.source === "watchdog") return e.kind === "quiet" ? "watchdog (no AI)" : "watchdog AI";
+  return {job: "job", events: "alert run", skipped: "job skipped", suppressed: "alert dropped"}[e.kind] || e.source;
+}
+function list(items) {
+  if (!items || !items.length) return "";
+  return "<ul>" + items.map((i) => "<li>" + esc(typeof i === "string" ? i : JSON.stringify(i)) + "</li>").join("") + "</ul>";
+}
+function section(title, html) { return html ? `<h4>${esc(title)}</h4>${html}` : ""; }
+function para(v) { return v ? `<p>${esc(v)}</p>` : ""; }
+
+function details(e) {
+  let h = "";
+  h += section("Why it ran / triggers", list(e.triggers));
+  if (e.events) h += section("Events handed to the AI", `<pre>${esc(JSON.stringify(e.events, null, 1))}</pre>`);
+  if (e.verdict) h += section("Verdict", `<pre>${esc(JSON.stringify(e.verdict, null, 1))}</pre>`);
+  h += section("AI reasoning", para(e.reasoning));
+  h += section("Suggested action", para(e.suggested_action));
+  if (e.recheck_minutes) h += section("AI follow-up", para(`Look again in ${e.recheck_minutes} min: ${e.watch_note || ""}`));
+  if (e.source === "watchdog" && e.kind !== "quiet") {
+    h += section("Passed on to the alert run", para(e.escalated ? "yes" : "no"));
+  }
+  if (e.actions && e.actions.length) {
+    h += section("What it changed or sent", e.actions.map((a) =>
+      `<div class="action ${a.error ? "err" : ""}"><pre>${esc(a.command)}</pre>${a.result ? `<details><summary>result</summary><pre>${esc(a.result)}</pre></details>` : ""}</div>`).join(""));
+  } else if (e.source === "runner" && (e.kind === "job" || e.kind === "events")) {
+    h += section("What it changed or sent", para("Nothing (no service calls, events, notifications or follow-ups)."));
+  }
+  h += section("Result", para(e.result));
+  if (e.facts) h += section("Plan inputs checked", `<pre>${esc(JSON.stringify(e.facts, null, 1))}</pre>`);
+  if (e.event) h += section("Alert", `<pre>${esc(JSON.stringify(e.event, null, 1))}</pre>`);
+  if (e.error) h += section("Error", `<pre>${esc(e.error)}</pre>`);
+  const meta = [e.model && `model ${e.model}`, e.duration_s && `${e.duration_s} s`, e.turns && `${e.turns} turns`,
+    e.steps && `${e.steps} steps`, e.cost_usd != null && `$${Number(e.cost_usd).toFixed(4)}`,
+    e.prompt_bytes && `${e.prompt_bytes} B prompt`].filter(Boolean).join(" · ");
+  h += section("Details", para(meta));
+  if (e.run_file) h += `<button class="more" data-run="${esc(e.run_file)}">Show full transcript</button><div class="transcript"></div>`;
+  return h;
+}
+
+async function showTranscript(btn) {
+  const box = btn.nextElementSibling;
+  btn.remove();
+  box.innerHTML = '<p class="meta">Loading…</p>';
+  try {
+    const r = await (await fetch("api/run/" + encodeURIComponent(btn.dataset.run))).json();
+    let h = `<details><summary>Prompt</summary><pre>${esc(r.prompt)}</pre></details>`;
+    for (const s of r.transcript || []) {
+      if (s.type === "text") h += `<div class="step"><div class="label">AI</div><p>${esc(s.text)}</p></div>`;
+      else if (s.type === "thinking") h += `<div class="step"><details><summary>AI thinking</summary><pre>${esc(s.text)}</pre></details></div>`;
+      else if (s.type === "tool_use") {
+        const cmd = s.input && (s.input.command || s.input.file_path || JSON.stringify(s.input));
+        h += `<div class="step"><div class="label">${esc(s.name)}</div><pre>${esc(cmd)}</pre></div>`;
+      } else if (s.type === "tool_result") {
+        h += `<div class="step"><details><summary>output${s.is_error ? " (error)" : ""}</summary><pre>${esc(s.text)}</pre></details></div>`;
+      }
+    }
+    if (!(r.transcript || []).length) h += para("No step-by-step transcript was recorded for this run.");
+    box.innerHTML = h;
+  } catch (err) {
+    box.innerHTML = para("Could not load the transcript: " + err);
+  }
+}
+
+function render() {
+  const shown = entries.filter(visible);
+  let h = "", day = "";
+  for (const e of shown) {
+    const d = fmtDay(e);
+    if (d !== day) { h += `<div class="day">${esc(d)}</div>`; day = d; }
+    const key = `${e.epoch}-${e.source}-${e.kind}`;
+    const sev = e.verdict && e.verdict.severity ? `sev-${e.verdict.severity}` : "";
+    const acted = e.actions && e.actions.some((a) => !a.error) ? "acted" : "";
+    const failed = e.ok === false ? "failed" : "";
+    const cost = e.cost_usd != null ? `$${Number(e.cost_usd).toFixed(3)}` : "";
+    h += `<div class="entry k-${esc(e.kind)} ${sev} ${acted} ${failed} ${opened.has(key) ? "open" : ""}" data-key="${esc(key)}">
+      <div class="row"><span class="time">${esc(fmtTime(e))}</span><span class="src">${esc(sourceLabel(e))}</span>
+      <span class="headline">${esc(e.headline)}</span><span class="meta">${esc(cost)}</span></div>
+      <div class="details">${opened.has(key) ? details(e) : ""}</div></div>`;
+  }
+  $("#list").innerHTML = h || '<div class="empty">Nothing to show with these filters yet.</div>';
+}
+
+$("#list").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-run]");
+  if (btn) { showTranscript(btn); return; }
+  const row = ev.target.closest(".row");
+  if (!row) return;
+  const el = row.parentElement, key = el.dataset.key;
+  if (opened.has(key)) { opened.delete(key); el.classList.remove("open"); return; }
+  opened.add(key);
+  const e = entries.find((x) => `${x.epoch}-${x.source}-${x.kind}` === key);
+  el.querySelector(".details").innerHTML = details(e);
+  el.classList.add("open");
+});
+["#f-runs", "#f-checks", "#f-skips", "#f-quiet"].forEach((s) => $(s).addEventListener("change", render));
+$("#f-text").addEventListener("input", render);
+
+async function load(older = false) {
+  const url = "api/activity?limit=300" + (older && oldest ? `&before=${oldest}` : "");
+  try {
+    const batch = await (await fetch(url)).json();
+    if (older) entries = entries.concat(batch);
+    else {
+      const newest = entries.length ? entries[0].epoch : 0;
+      entries = batch.filter((e) => e.epoch > newest).concat(entries.length ? entries : []);
+      if (!newest) entries = batch;
+    }
+    if (entries.length) oldest = entries[entries.length - 1].epoch;
+    $("#more").style.display = batch.length < 300 && older ? "none" : "block";
+    $("#status").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    render();
+  } catch (err) {
+    $("#status").textContent = "could not load activity";
+  }
+}
+$("#more").addEventListener("click", () => load(true));
+load();
+setInterval(() => { if ($("#activity").style.display !== "none") load(); }, 30000);
+</script>
+</body>
+</html>

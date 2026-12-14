@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
@@ -16,6 +17,8 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import ha_bridge  # noqa: E402
 import opencode_config  # noqa: E402
 import runner  # noqa: E402
+import activity  # noqa: E402
+import panel  # noqa: E402
 import wait_for_ha_event  # noqa: E402
 import watchdog  # noqa: E402
 
@@ -1237,6 +1240,109 @@ class TestRunner(unittest.TestCase):
             finally:
                 for k, v in old.items():
                     setattr(runner, k, v)
+
+
+class TestActivityAndPanel(unittest.TestCase):
+    def test_parse_stream_and_actions(self):
+        lines = [
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "window?"},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ha-api get climate.x"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "19.0"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash",
+                "input": {"command": "ha-api notify --title W --message 'close window'"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2",
+                "content": [{"type": "text", "text": "[]"}]}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Notified. Done."}]}},
+            {"type": "result", "subtype": "success", "result": "Notified. Done.", "num_turns": 3, "total_cost_usd": 0.01},
+        ]
+        env, steps = runner.parse_stream("\n".join(json.dumps(l) for l in lines))
+        self.assertEqual(env["num_turns"], 3)
+        self.assertEqual([s["type"] for s in steps], ["thinking", "tool_use", "tool_result", "tool_use", "tool_result", "text"])
+        actions = runner.extract_actions(steps)
+        self.assertEqual(len(actions), 1)
+        self.assertIn("ha-api notify", actions[0]["command"])
+        self.assertEqual(actions[0]["result"], "[]")
+        self.assertFalse(actions[0]["error"])
+        env, steps = runner.parse_stream(json.dumps({"result": "plain json", "is_error": False}))
+        self.assertEqual((env["result"], steps), ("plain json", []))
+
+    def test_activity_record_read_and_paging(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "a.jsonl"
+            for i in range(5):
+                activity.record("watchdog", "check", f"entry {i}", path=path, n=i, big="x" * 30000)
+                time.sleep(0.11)
+            items = activity.read(limit=2, path=path)
+            self.assertEqual([e["n"] for e in items], [4, 3])
+            self.assertTrue(items[0]["big"].endswith("(truncated)"))
+            older = activity.read(limit=10, before=items[-1]["epoch"], path=path)
+            self.assertEqual([e["n"] for e in older], [2, 1, 0])
+            activity.record("watchdog", "check", "x", path=Path("/proc/nope/a.jsonl"))  # never raises
+
+
+class TestPanel(AioHTTPTestCase):
+    async def get_application(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        upstream = web.Application()
+
+        async def page(request):
+            return web.Response(text="ttyd page " + request.path_qs, content_type="text/html")
+
+        async def ws(request):
+            sock = web.WebSocketResponse(protocols=("tty",))
+            await sock.prepare(request)
+            async for msg in sock:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    await sock.send_str("echo:" + msg.data)
+                elif msg.type == aiohttp.WSMsgType.BINARY:
+                    await sock.send_bytes(b"echo:" + msg.data)
+            return sock
+
+        upstream.router.add_get("/terminal/ws", ws)
+        upstream.router.add_get("/terminal/{tail:.*}", page)
+        self.up_runner = web.AppRunner(upstream)
+        await self.up_runner.setup()
+        site = web.TCPSite(self.up_runner, "127.0.0.1", 0)
+        await site.start()
+        panel.TTYD_PORT = site._server.sockets[0].getsockname()[1]
+        panel.RUNS_DIR = tmp / "runs"
+        panel.RUNS_DIR.mkdir()
+        (panel.RUNS_DIR / "20261214-101525_job_weather_check.json").write_text('{"prompt": "p"}')
+        self.saved = (activity.ACTIVITY_PATH, panel.TTYD_PORT, panel.RUNS_DIR)
+        activity.ACTIVITY_PATH = tmp / "activity.jsonl"
+        activity.record("runner", "job", "Job weather_check: ok")
+        return panel.build_app()
+
+    async def asyncTearDown(self):
+        await super().asyncTearDown()
+        await self.up_runner.cleanup()
+        activity.ACTIVITY_PATH, panel.TTYD_PORT, panel.RUNS_DIR = self.saved
+        self.tmp.cleanup()
+
+    async def test_page_api_and_terminal_proxy(self):
+        resp = await self.client.get("/")
+        self.assertEqual(resp.status, 200)
+        self.assertIn("Activity", await resp.text())
+        items = await (await self.client.get("/api/activity")).json()
+        self.assertEqual(items[0]["headline"], "Job weather_check: ok")
+        resp = await self.client.get("/api/run/20261214-101525_job_weather_check.json")
+        self.assertEqual((await resp.json())["prompt"], "p")
+        self.assertEqual((await self.client.get("/api/run/..%2Fstate.json")).status, 400)
+        self.assertEqual((await self.client.get("/api/run/20261214-101525_missing.json")).status, 404)
+        resp = await self.client.get("/terminal/token?x=1")
+        self.assertEqual(await resp.text(), "ttyd page /terminal/token?x=1")
+        resp = await self.client.get("/terminal", allow_redirects=False)
+        self.assertEqual(resp.status, 302)
+        async with self.client.ws_connect("/terminal/ws", protocols=("tty",)) as sock:
+            self.assertEqual(sock.protocol, "tty")
+            await sock.send_bytes(b"0hello")
+            msg = await sock.receive(timeout=5)
+            self.assertEqual(msg.data, b"echo:0hello")
+            await sock.send_str("{}")
+            msg = await sock.receive(timeout=5)
+            self.assertEqual(msg.data, "echo:{}")
 
 
 if __name__ == "__main__":

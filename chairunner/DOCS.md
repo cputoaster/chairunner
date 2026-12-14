@@ -9,6 +9,16 @@
    - For **Claude Code (`claude`)**: follow the displayed sign-in URL (`claude auth login`) and paste the code. Credentials persist under `/data/.claude`. The session starts with `--remote-control chairunner`, so you can drive it from claude.ai or the Claude app.
    - For **OpenCode (`opencode`)**: to use a local OpenAI-compatible model (Ollama, LM Studio, llama.cpp), set **Local LLM Base URL** (e.g. `http://my-workstation.local:1234/v1`) and **Local LLM Model ID**, or pass API keys (such as `XAI_API_KEY=...` for Grok) via **Extra Environment Variables**.
 
+## Activity Panel
+
+The ChaiRunner sidebar panel has two tabs. **Terminal** is the tmux session (as before). **Activity** is a timeline, newest first, of:
+
+- watchdog checks: what triggered a look, the AI's verdict and reasoning, the suggested action, whether it was passed on, and the AI's note for its next look (quiet checks without AI are hidden unless enabled);
+- scheduled jobs and alert runs: why they ran, what they changed or sent (service calls, events, notifications, follow-ups), the result, model, duration and cost, plus the full transcript (prompt, AI text and thinking, every command and its output);
+- jobs skipped by the pre-check (with the plan inputs that were compared) and alerts dropped as repeats.
+
+Data: `/data/activity/activity.jsonl` and `/data/runner/runs/`.
+
 ## Security & Shadow Mode
 
 - ChaiRunner does **not** mount `/config`.

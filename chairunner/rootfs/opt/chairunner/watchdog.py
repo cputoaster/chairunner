@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import copy
+
+import activity
 from datetime import datetime, timezone
 import json
 import os
@@ -1095,6 +1097,11 @@ def run_once(
     )
 
     result, conv_id = parse_agy_output(proc.stdout)
+    try:
+        envelope = json.loads(proc.stdout.strip() or "{}")
+    except ValueError:
+        envelope = {}
+    envelope = envelope if isinstance(envelope, dict) else {}
     if profile == "claude_code":
         conv_id = None  # --no-session-persistence: nothing to clean up
     else:
@@ -1141,10 +1148,47 @@ def run_once(
         "escalated": escalate,
         "dry_run": dry_run,
         "conversation_cleaned": conv_id,
+        "cost_usd": envelope.get("total_cost_usd"),
+        "duration_s": round(float(envelope.get("duration_ms") or 0) / 1000, 1) or None,
         "entity_count": snapshot["entity_count"],
         "snapshot_bytes": snap_bytes,
         "result": result,
     }
+
+
+def record_check(outcome: dict[str, Any], model: str) -> None:
+    """One Activity entry per check: quiet ones briefly, AI ones with the verdict and its reasoning."""
+    if not outcome.get("ai_called"):
+        activity.record(
+            "watchdog",
+            "quiet",
+            "Quiet: nothing worth an AI look",
+            entities=outcome.get("entity_count"),
+        )
+        return
+    res = outcome.get("result") or {}
+    if res.get("anomaly"):
+        headline = f"{str(res.get('severity', '')).upper()}: {res.get('title') or res.get('dedup_key')}"
+        if not outcome.get("escalated"):
+            headline += " (repeat within cooldown, not passed on)"
+    else:
+        headline = f"OK: {res.get('title') or 'no anomaly'}"
+    activity.record(
+        "watchdog",
+        "anomaly" if res.get("anomaly") else "check",
+        headline,
+        model=model,
+        triggers=outcome.get("pre_gate_reasons") or [],
+        verdict={k: res.get(k) for k in ("anomaly", "severity", "dedup_key", "title", "entities")},
+        reasoning=res.get("summary"),
+        suggested_action=res.get("suggested_action"),
+        recheck_minutes=res.get("recheck_minutes"),
+        watch_note=res.get("watch_note"),
+        escalated=outcome.get("escalated"),
+        cost_usd=outcome.get("cost_usd"),
+        duration_s=outcome.get("duration_s"),
+        prompt_bytes=outcome.get("snapshot_bytes"),
+    )
 
 
 def save_watchdog_state(
@@ -1264,6 +1308,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile=profile,
                 gate_state=gate_state,
             )
+            record_check(outcome, model)
             if outcome["ai_called"]:
                 last_ai_check_ts = time.time()
                 res = outcome["result"]
@@ -1282,6 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except Exception as exc:
             print(f"watchdog error: {exc}", file=sys.stderr, flush=True)
+            activity.record("watchdog", "error", f"Check failed: {str(exc)[:200]}", error=str(exc))
         if not args.dry_run:
             save_watchdog_state(WATCHDOG_STATE_PATH, history, last_seen, prev_states, gate_state, last_ai_check_ts)
         time.sleep(max(1, interval_min) * 60)

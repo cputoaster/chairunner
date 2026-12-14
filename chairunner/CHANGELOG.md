@@ -4,6 +4,15 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0] - 2026-12-14
+
+### Added
+- **Activity tab in the sidebar panel:** a timeline of what ChaiRunner did and why: every watchdog check (triggers, the AI's verdict, reasoning, suggested action and its own follow-up note; quiet checks optional), every scheduled job and alert run (why it ran, what it changed or sent, result, model, duration, cost), jobs skipped by the pre-check (with the plan inputs) and alerts dropped as repeats. Each run opens to its full transcript (prompt, AI text and thinking, every command and its output). Search and filters; refreshes every 30 s.
+- Runs now use Claude Code's `stream-json` output to keep the transcript; entries are stored in `/data/activity/activity.jsonl` (rotated at 5 MB).
+
+### Changed
+- The Ingress port is served by `panel.py`; ttyd moved to `127.0.0.1:7682` under `/terminal` (Terminal tab) and is restarted if it exits.
+
 ## [0.5.4] - 2026-12-14
 
 ### Changed

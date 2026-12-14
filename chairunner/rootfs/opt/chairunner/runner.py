@@ -30,6 +30,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import activity
+
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
@@ -512,7 +514,14 @@ def intake_events(
             if key and prev and now_ts - float(prev.get("ts", 0)) < repeat_window and rank <= SEVERITY_RANK.get(
                 prev.get("sev", "critical"), 3
             ):
-                log(f"suppressed repeat alert {key} ({kind}); handled {int((now_ts - prev['ts']) / 60)} min ago")
+                ago = int((now_ts - prev["ts"]) / 60)
+                log(f"suppressed repeat alert {key} ({kind}); handled {ago} min ago")
+                activity.record(
+                    "runner",
+                    "suppressed",
+                    f"Dropped repeat alert {key} ({kind}): the AI handled it {ago} min ago and it is not worse",
+                    event=data,
+                )
                 continue
             dup = next(
                 (
@@ -583,7 +592,9 @@ def resolve_model(choice: str | None, profile: str, opts: dict[str, Any]) -> str
 
 def build_agent_command(profile: str, prompt: str, model: str | None, timeout_s: int) -> list[str] | None:
     if profile == "claude_code":
-        cmd = [shutil.which("claude") or "/data/.local/bin/claude", "-p", prompt, "--output-format", "json"]
+        # stream-json: the run's full course (text, tool calls, tool output) for the Activity panel
+        cmd = [shutil.which("claude") or "/data/.local/bin/claude", "-p", prompt, "--output-format", "stream-json"]
+        cmd += ["--verbose"]
         # --no-session-persistence: runs stay out of the interactive session's history and /resume list
         # (each run's prompt and result are kept in /data/runner/runs instead)
         cmd += ["--strict-mcp-config", "--no-session-persistence"]
@@ -603,6 +614,79 @@ def parse_envelope(stdout: str) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except json.JSONDecodeError:
         return {}
+
+
+MAX_STEP_CHARS = 6000
+
+
+def parse_stream(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Claude stream-json -> (final result envelope, simplified transcript). Plain JSON (agy) -> (envelope, [])."""
+    lines = [l for l in stdout.splitlines() if l.strip().startswith("{")]
+    if len(lines) <= 1:
+        return parse_envelope(stdout), []
+    envelope: dict[str, Any] = {}
+    steps: list[dict[str, Any]] = []
+    for raw in lines:
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        mtype = msg.get("type")
+        if mtype == "result":
+            envelope = msg
+            continue
+        if mtype not in ("assistant", "user"):
+            continue
+        for block in (msg.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text" and block.get("text"):
+                steps.append({"type": "text", "text": block["text"][:MAX_STEP_CHARS]})
+            elif btype == "thinking" and block.get("thinking"):
+                steps.append({"type": "thinking", "text": block["thinking"][:MAX_STEP_CHARS]})
+            elif btype == "tool_use":
+                steps.append({"type": "tool_use", "id": block.get("id"), "name": block.get("name"), "input": block.get("input")})
+            elif btype == "tool_result":
+                content = block.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
+                steps.append({
+                    "type": "tool_result",
+                    "id": block.get("tool_use_id"),
+                    "is_error": bool(block.get("is_error")),
+                    "text": str(content or "")[:MAX_STEP_CHARS],
+                })
+    return envelope, steps
+
+
+ACTION_MARKERS = ("ha-api call-service", "ha-api fire-event", "ha-api notify", "ha-followup")
+
+
+def extract_actions(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Commands that changed something in Home Assistant (services, events, notifications, follow-ups)."""
+    results = {s.get("id"): s for s in steps if s.get("type") == "tool_result"}
+    actions = []
+    for step in steps:
+        if step.get("type") != "tool_use":
+            continue
+        command = str((step.get("input") or {}).get("command") or "")
+        if any(marker in command for marker in ACTION_MARKERS):
+            res = results.get(step.get("id")) or {}
+            actions.append({
+                "command": command[:1000],
+                "result": str(res.get("text") or "")[:500],
+                "error": res.get("is_error") or "blocked_by_shadow_mode" in str(res.get("text") or ""),
+            })
+    return actions
+
+
+def _first_sentence(text: str, limit: int = 220) -> str:
+    text = " ".join(str(text or "").split())
+    for stop in (". ", "! ", "? "):
+        if stop in text[:limit]:
+            return text[: text.index(stop, 0, limit) + 1]
+    return text[:limit]
 
 
 def _local_str(now_ts: float, tz) -> str:
@@ -670,6 +754,7 @@ def run_agent(
     timeout_s: int,
     label: str,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    context: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     cmd = build_agent_command(profile, prompt, model, timeout_s)
     if cmd is None:
@@ -682,14 +767,15 @@ def run_agent(
             capture_output=True,
             text=True,
             cwd=str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None,
+            stdin=subprocess.DEVNULL,
             timeout=timeout_s + 60,
             check=False,
         )
         rc, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         rc, stdout, stderr = -1, "", f"timed out after {timeout_s + 60}s"
-    env = parse_envelope(stdout)
-    ok = rc == 0 and not env.get("is_error")
+    env, steps = parse_stream(stdout)
+    ok = rc == 0 and bool(env) and not env.get("is_error")
     duration = time.time() - started
     summary = str(env.get("result") or env.get("response") or stderr or stdout)[:300].replace("\n", " ")
     cost = env.get("total_cost_usd")
@@ -707,22 +793,48 @@ def run_agent(
         "model": model,
         "prompt": prompt,
         "envelope": env or {"stdout": stdout[-4000:], "stderr": stderr[-4000:]},
+        "transcript": steps,
     }
-    save_run(record)
+    run_file = save_run(record)
+    ctx = context or {}
+    result_text = str(env.get("result") or env.get("response") or "")
+    if ok:
+        headline = f"{label}: {_first_sentence(result_text) or 'done'}"
+    else:
+        headline = f"{label}: FAILED ({_first_sentence(result_text or stderr or stdout, 160) or 'rc=' + str(rc)})"
+    activity.record(
+        "runner",
+        ctx.get("kind", "run"),
+        headline,
+        ok=ok,
+        model=model,
+        triggers=ctx.get("reasons") or [],
+        events=ctx.get("events"),
+        result=result_text,
+        actions=extract_actions(steps),
+        steps=len(steps),
+        turns=env.get("num_turns"),
+        cost_usd=cost,
+        duration_s=round(duration, 1),
+        run_file=run_file,
+    )
     return ok, env
 
 
-def save_run(record: dict[str, Any]) -> None:
+def save_run(record: dict[str, Any]) -> str | None:
     runs = STATE_DIR / "runs"
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in record["label"])
+    name = f"{time.strftime('%Y%m%d-%H%M%S')}_{safe}.json"
     try:
         runs.mkdir(parents=True, exist_ok=True)
-        name = f"{time.strftime('%Y%m%d-%H%M%S')}_{record['label'].replace('/', '_').replace(' ', '_')}.json"
         (runs / name).write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         files = sorted(runs.glob("*.json"))
         for old in files[:-MAX_RUN_FILES]:
             old.unlink()
+        return name
     except Exception as exc:
         log(f"could not save run record: {exc}")
+        return None
 
 
 # ---------------------------------------------------------------- follow-ups (ha-followup)
@@ -851,6 +963,12 @@ class Runner:
             )
             if not reasons:
                 log(f"job {name}: pre-check quiet, plan inputs unchanged -> skipped AI (0 tokens)")
+                activity.record(
+                    "runner",
+                    "skipped",
+                    f"Job {name}: skipped, plan inputs unchanged since the last AI run (0 tokens)",
+                    facts={k: facts.get(k) for k in ("weather_source", "obs", "solar", "solar_covered", "plan_created", "tariffs")},
+                )
                 return
         prompt = build_job_prompt(job, reasons, now_ts, tz, (facts or {}).get("weather_source"))
         model = resolve_model(job.get("model"), str(opts.get("agent_profile") or "antigravity"), opts)
@@ -858,7 +976,14 @@ class Runner:
             log(f"[dry-run] job {name} model={model} reasons={reasons}\n{prompt}")
             return
         timeout_s = int(float(cfg.get("job_timeout_minutes", 15)) * 60)
-        ok, _ = run_agent(str(opts.get("agent_profile") or "antigravity"), prompt, model, timeout_s, f"job {name}")
+        ok, _ = run_agent(
+            str(opts.get("agent_profile") or "antigravity"),
+            prompt,
+            model,
+            timeout_s,
+            f"job {name}",
+            context={"kind": "job", "reasons": reasons},
+        )
         if ok and facts is not None and (job.get("baseline") or precheck):
             baselines["plan_inputs"] = facts
         if not ok and item["attempts"] + 1 < MAX_ATTEMPTS:
@@ -878,8 +1003,22 @@ class Runner:
             self.state["pending"] = []
             return
         timeout_s = int(float(cfg.get("job_timeout_minutes", 15)) * 60)
+        summary = []
+        for p in batch:
+            ev, data = p["event"], p["event"].get("data") or {}
+            if ev.get("type") == "watchdog_anomaly":
+                summary.append({"kind": p["kind"], "dedup_key": data.get("dedup_key"), "title": data.get("title"),
+                                "summary": data.get("summary"), "suggested_action": data.get("suggested_action")})
+            else:
+                summary.append({"kind": p["kind"], "type": ev.get("type"), "entity_id": ev.get("entity_id"),
+                                "old": ev.get("old"), "new": ev.get("new"), "data": data or None})
         ok, _ = run_agent(
-            str(opts.get("agent_profile") or "antigravity"), prompt, model, timeout_s, f"events {'+'.join(kinds)}"
+            str(opts.get("agent_profile") or "antigravity"),
+            prompt,
+            model,
+            timeout_s,
+            f"events {'+'.join(kinds)}",
+            context={"kind": "events", "events": summary},
         )
         if ok:
             handled = self.state.setdefault("handled_alerts", {})
