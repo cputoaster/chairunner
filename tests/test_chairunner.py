@@ -303,6 +303,25 @@ class TestShadowProxy(AioHTTPTestCase):
         )
         self.assertEqual(resp.status, 200)
 
+        # A single entity in allowed_entities passes; the same call on another entity does not
+        time.sleep(0.02)
+        self.options_path.write_text(
+            json.dumps(
+                {
+                    "mode": "shadow",
+                    "allowed_service_domains": ["persistent_notification"],
+                    "allowed_entities": ["cover.roof_window"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(self.options_path, (time.time() + 1, time.time() + 1))
+        resp = await self.client.post("/ha/services/cover/open_cover", json={"entity_id": "cover.roof_window"})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.upstream_calls[-1][1], "/services/cover/open_cover")
+        resp = await self.client.post("/ha/services/cover/open_cover", json={"entity_id": "cover.garage_door"})
+        self.assertEqual(resp.status, 403)
+
         # Switching options.json to active mode permits number.set_value
         time.sleep(0.02)
         self.options_path.write_text(
@@ -762,6 +781,26 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(reasons_dis, ["pre_gate_disabled"])
 
 
+class TestAllowedEntities(unittest.TestCase):
+    OPTS = {"mode": "shadow", "allowed_service_domains": ["notify"], "allowed_entities": ["cover.roof_window"]}
+
+    def test_listed_entity_allowed(self):
+        allow = ha_bridge.is_entity_call_allowed
+        self.assertTrue(allow("cover", {"entity_id": "cover.roof_window"}, self.OPTS))
+        self.assertTrue(allow("cover", {"target": {"entity_id": ["cover.roof_window"]}, "position": 30}, self.OPTS))
+
+    def test_other_targets_refused(self):
+        allow = ha_bridge.is_entity_call_allowed
+        self.assertFalse(allow("cover", {"entity_id": ["cover.roof_window", "cover.garage_door"]}, self.OPTS))
+        self.assertFalse(allow("cover", {"entity_id": "cover.roof_window, cover.garage_door"}, self.OPTS))
+        self.assertFalse(allow("cover", {"entity_id": "all"}, self.OPTS))
+        self.assertFalse(allow("cover", {}, self.OPTS))
+        self.assertFalse(allow("cover", {"entity_id": "cover.roof_window", "area_id": "attic"}, self.OPTS))
+        self.assertFalse(allow("cover", {"target": {"entity_id": "cover.roof_window", "device_id": "x"}}, self.OPTS))
+        self.assertFalse(allow("homeassistant", {"entity_id": "cover.roof_window"}, self.OPTS))
+        self.assertFalse(allow("cover", {"entity_id": "cover.roof_window"}, {"allowed_entities": []}))
+
+
 class TestWatchdogModes(unittest.TestCase):
     def _snap(self, d10, d30, action="idle", valve="off"):
         return {
@@ -1002,6 +1041,28 @@ class TestRunner(unittest.TestCase):
         morning = dt(2026, 12, 15, 6, 30, tzinfo=self.TZ).timestamp()
         self.assertEqual(state["pending"][0]["due"], morning)  # info held until quiet hours end
         self.assertEqual(state["pending"][1]["due"], night + 300)
+
+    def test_followups(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = runner.STATE_DIR
+            runner.STATE_DIR = Path(td)
+            try:
+                self.assertEqual(runner.parse_delay("15m"), 900)
+                self.assertEqual(runner.parse_delay("2h"), 7200)
+                self.assertEqual(runner.parse_delay("30"), 1800)
+                with self.assertRaises(ValueError):
+                    runner.add_followup("25h", "x", now_ts=0)
+                runner.add_followup("15m", "Close the roof window if still open.", now_ts=1000)
+                runner.add_followup("1h", "Later check.", now_ts=1000)
+                state = {}
+                self.assertEqual(runner.due_followups(state, 1000 + 899), [])
+                due = runner.due_followups(state, 1000 + 900)
+                self.assertEqual([d["prompt"] for d in due], ["Close the roof window if still open."])
+                self.assertEqual(runner.due_followups(state, 1000 + 901), [])  # not twice
+                self.assertEqual(len(runner.due_followups(state, 1000 + 3600)), 1)
+                self.assertFalse((Path(td) / runner.FOLLOWUPS_NAME).exists())  # emptied
+            finally:
+                runner.STATE_DIR = old
 
     def test_resolve_model(self):
         opts = {"model": "gemini-pro-orchestrator-neon", "watchdog_model": "gemini-4-hydrogen-low"}

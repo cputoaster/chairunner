@@ -89,6 +89,40 @@ def is_service_allowed(
     return domain in allowed, allowed
 
 
+TARGET_SELECTOR_KEYS = ("area_id", "device_id", "label_id", "floor_id")
+
+
+def _service_entity_ids(body: Any) -> list[str] | None:
+    """Entity IDs a service call targets, or None if it targets anything else (areas, devices, all, none)."""
+    if not isinstance(body, dict):
+        return None
+    target = body.get("target") if isinstance(body.get("target"), dict) else {}
+    if any(k in body or k in target for k in TARGET_SELECTOR_KEYS):
+        return None
+    ids: list[str] = []
+    for raw in (body.get("entity_id"), target.get("entity_id")):
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            raw = [part.strip() for part in raw.split(",")]
+        if not isinstance(raw, list):
+            return None
+        ids.extend(str(e).strip() for e in raw)
+    if not ids or any(not e or e == "all" for e in ids):
+        return None
+    return ids
+
+
+def is_entity_call_allowed(domain: str, body: Any, options: dict[str, Any]) -> bool:
+    """Shadow-mode exception: a call is allowed when every entity it targets is listed in allowed_entities
+    and belongs to the service's domain (e.g. cover.open_cover on cover.roof_window)."""
+    allowed = {str(e).strip() for e in (options.get("allowed_entities") or []) if str(e).strip()}
+    ids = _service_entity_ids(body)
+    if not allowed or not ids:
+        return False
+    return all(e in allowed and e.split(".", 1)[0] == domain for e in ids)
+
+
 def is_event_allowed(
     event_type: str, options: dict[str, Any]
 ) -> tuple[bool, list[str]]:
@@ -276,6 +310,7 @@ class HABridgeApp:
                 "ws_connected": self.ws_connected,
                 "mode": opts.get("mode", "shadow"),
                 "allowed_service_domains": opts.get("allowed_service_domains", []),
+                "allowed_entities": opts.get("allowed_entities", []),
                 "allowed_events": opts.get("allowed_events", []),
                 "watch_entities": opts.get("watch_entities", []),
             }
@@ -381,7 +416,15 @@ class HABridgeApp:
         domain = request.match_info["domain"]
         service = request.match_info["service"]
         opts = self.options_store.get()
+        raw = await request.read()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
         allowed, allowlist = is_service_allowed(domain, opts)
+        if not allowed and is_entity_call_allowed(domain, body, opts):
+            allowed = True
+            logger.info("Allowed %s.%s on allowed_entities %s", domain, service, _service_entity_ids(body))
         if not allowed:
             logger.warning(
                 "Blocked service call %s.%s in shadow mode (allowed=%s)",
@@ -399,15 +442,11 @@ class HABridgeApp:
                     "domain": domain,
                     "service": service,
                     "allowed_service_domains": allowlist,
+                    "allowed_entities": opts.get("allowed_entities", []),
                 },
                 status=403,
             )
 
-        raw = await request.read()
-        try:
-            body = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception:
-            return web.json_response({"error": "invalid_json"}, status=400)
         return await self._proxy_rest("POST", f"/services/{domain}/{service}", json_body=body)
 
     async def handle_event(self, request: web.Request) -> web.Response:

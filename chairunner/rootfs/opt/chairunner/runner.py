@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -40,6 +41,9 @@ WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
 JOBS_PATH = Path(os.environ.get("CHAIRUNNER_JOBS", str(WORKSPACE_DIR / "jobs.json")))
 EVENT_QUEUE_PATH = Path(os.environ.get("CHAIRUNNER_EVENT_QUEUE", "/data/events/queue.jsonl"))
 STATE_DIR = Path(os.environ.get("CHAIRUNNER_RUNNER_DIR", "/data/runner"))
+
+FOLLOWUPS_NAME = "followups.jsonl"
+MAX_FOLLOWUP_MINUTES = 24 * 60
 
 SEVERITY_RANK = {"none": 0, "info": 1, "warning": 2, "critical": 3}
 LOOP_SECONDS = 15
@@ -609,7 +613,9 @@ ONE_SHOT_RULES = (
     "This is a one-shot run in a fresh session; you remember nothing from earlier runs except what is in the "
     "workspace files. Durable knowledge lives in /data/workspace (HOME.md, schedules.md, memory/, shadow_log.jsonl).\n"
     "Do NOT start ha-wait-event and do NOT create /schedule jobs, timers or background loops: the ChaiRunner "
-    "runner schedules the jobs and delivers events, and it ends this session when you finish.\n"
+    "runner schedules the jobs and delivers events, and it ends this session when you finish. If something must "
+    "be checked or undone later (e.g. close a window you opened), run `ha-followup --in 15m \"<what to check or "
+    "do, with all context needed>\"`; a new session gets that text at that time.\n"
     "Keep it efficient: read only the history/statistics you need. When done, append one JSON line to "
     "/data/workspace/shadow_log.jsonl and end with a 1-3 sentence summary of what you did."
 )
@@ -717,6 +723,66 @@ def save_run(record: dict[str, Any]) -> None:
             old.unlink()
     except Exception as exc:
         log(f"could not save run record: {exc}")
+
+
+# ---------------------------------------------------------------- follow-ups (ha-followup)
+
+
+def parse_delay(raw: str) -> float:
+    """'15m', '2h', '90s', '30' (minutes) -> seconds."""
+    raw = str(raw).strip().lower()
+    units = {"s": 1, "m": 60, "h": 3600}
+    if raw and raw[-1] in units:
+        return float(raw[:-1]) * units[raw[-1]]
+    return float(raw) * 60
+
+
+def add_followup(delay: str, prompt: str, model: str = "light", now_ts: float | None = None) -> dict[str, Any]:
+    """Ask the runner to start a new one-shot session later (one-shot runs cannot keep timers)."""
+    seconds = parse_delay(delay)
+    if not 0 < seconds <= MAX_FOLLOWUP_MINUTES * 60:
+        raise ValueError(f"delay must be between 1 s and {MAX_FOLLOWUP_MINUTES // 60} h")
+    if not prompt.strip():
+        raise ValueError("prompt is empty")
+    now_ts = time.time() if now_ts is None else now_ts
+    item = {
+        "id": uuid.uuid4().hex,
+        "at": now_ts + seconds,
+        "prompt": prompt.strip()[:4000],
+        "model": model or "light",
+    }
+    path = STATE_DIR / FOLLOWUPS_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return item
+
+
+def due_followups(state: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
+    path = STATE_DIR / FOLLOWUPS_NAME
+    if not path.exists():
+        return []
+    done: dict[str, float] = state.setdefault("done_followups", {})
+    due, keep_lines = [], 0
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        try:
+            item = json.loads(raw)
+        except Exception:
+            continue
+        if item.get("id") in done:
+            continue
+        keep_lines += 1
+        if float(item.get("at", 0)) <= now_ts:
+            done[item["id"]] = now_ts
+            due.append(item)
+    for k in [k for k, v in done.items() if now_ts - float(v) > 2 * 86400]:
+        del done[k]
+    if keep_lines == len(due):  # nothing left waiting: start a fresh file
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return due
 
 
 # ---------------------------------------------------------------- main loop
@@ -840,10 +906,21 @@ class Runner:
     # --- loop
     def step(self, now_ts: float | None = None) -> None:
         now_ts = time.time() if now_ts is None else now_ts
+        # Pick up state written by a manual `runner.py --run-job` (e.g. a new baseline) since the last step
+        if not self.dry_run and self.state_path.exists():
+            self.state = self._load_state()
         cfg = load_config()
         opts = load_options()
         tz = get_tz(cfg.get("timezone"))
         self.schedule_due_jobs(cfg, now_ts, tz)
+        for item in due_followups(self.state, now_ts):
+            created = _local_str(float(item["at"]), tz)
+            job = {
+                "name": "followup",
+                "model": item.get("model") or "light",
+                "prompt": f"Follow-up you (an earlier run) asked for, due {created}:\n{item.get('prompt')}",
+            }
+            self.queue.append({"job": job, "not_before": now_ts, "attempts": 0})
         new_events = read_new_events(EVENT_QUEUE_PATH, self.cursor_path)
         if new_events:
             intake_events(new_events, self.state, cfg.get("events") or {}, now_ts, tz)
@@ -872,7 +949,29 @@ class Runner:
             time.sleep(LOOP_SECONDS)
 
 
+def followup_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ha-followup",
+        description="Have the ChaiRunner runner start a new one-shot session later (e.g. to close a window again).",
+    )
+    parser.add_argument("--in", dest="delay", required=True, help="Delay: 90s, 15m, 2h (max 24h)")
+    parser.add_argument("--model", default="light", help="plan, light (default) or a model name")
+    parser.add_argument("prompt", help="What the later session should check or do (it remembers nothing else)")
+    args = parser.parse_args(argv)
+    try:
+        item = add_followup(args.delay, args.prompt, args.model)
+    except ValueError as exc:
+        print(f"ha-followup: {exc}", file=sys.stderr)
+        return 2
+    when = datetime.fromtimestamp(item["at"], get_tz(load_config().get("timezone")))
+    print(json.dumps({"scheduled": when.isoformat(timespec="minutes"), "id": item["id"]}))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "add-followup":
+        return followup_main(argv[1:])
     parser = argparse.ArgumentParser(description="ChaiRunner one-shot job runner")
     parser.add_argument("--run-job", metavar="NAME", help="Run one job from jobs.json now (pre-check applies)")
     parser.add_argument("--precheck", action="store_true", help="Print plan-input facts and the diff to the baseline")

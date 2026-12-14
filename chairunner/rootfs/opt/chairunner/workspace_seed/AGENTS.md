@@ -7,7 +7,7 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - You do **not** have `/config` filesystem access or `SUPERVISOR_TOKEN`.
 - All Home Assistant access goes through `ha-api`, which talks to a local bridge (`127.0.0.1:8765`).
 - Check your current mode anytime with `ha-api health`.
-- In `shadow` mode, `ha-api call-service` blocks all domains not listed in `allowed_service_domains` and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
+- In `shadow` mode, `ha-api call-service` blocks all domains not listed in `allowed_service_domains` (except calls whose target entities are all listed in `allowed_entities`; name them with `entity_id`) and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
 
 ## Available Home Assistant Commands (`ha-api`)
 
@@ -28,6 +28,9 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
   scheduled job in `/data/workspace/jobs.json` and for each batch of Home Assistant events. Do the task in the prompt,
   then finish. Do not start `ha-wait-event`, `/schedule` jobs, timers or background loops; you remember nothing
   between runs except the workspace files. An interactive session may also be open for the user.
+  To check or undo something later (e.g. close a window you opened), run
+  `ha-followup --in 15m "<what to check or do, with the context needed>"` (`90s`/`15m`/`2h`, max 24 h,
+  `--model plan|light`); the runner starts a new session with that text at that time.
 - **Runner mode `session`:** one long-lived session. Keep `ha-wait-event` running as a background command and restore
   the recurring jobs listed in `schedules.md` with `/schedule` (`IsDaemon: true`) at startup.
 

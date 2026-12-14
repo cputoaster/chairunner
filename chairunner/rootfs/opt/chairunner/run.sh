@@ -88,6 +88,7 @@ if [ ! -f "$AGY_SETTINGS" ]; then
       "command(ha-api stats)",
       "command(ha-api template)",
       "command(ha-api forecast)",
+      "command(ha-followup)",
       "command(ha-api notify)",
       "command(ha-api fire-event)",
       "command(ha-api call-service)",
@@ -116,14 +117,16 @@ if [ ! -f "$CLAUDE_SETTINGS" ]; then
       "Bash(ha-api stats*)",
       "Bash(ha-api template*)",
       "Bash(ha-api forecast*)",
+      "Bash(ha-followup*)",
       "Bash(ha-api notify*)",
       "Bash(ha-api fire-event*)",
       "Bash(ha-api call-service*)",
       "Bash(ha-wait-event*)",
       "Bash(python3 *)",
       "Bash(curl *)",
-      "Write(/data/workspace/**)",
-      "Edit(/data/workspace/**)"
+      "Bash",
+      "Write(//data/workspace/**)",
+      "Edit(//data/workspace/**)"
     ]
   }
 }
@@ -134,8 +137,17 @@ fi
 python3 - "$AGY_SETTINGS" "$CLAUDE_SETTINGS" <<'PY' || echo "[ChaiRunner] could not update CLI allowlists" >&2
 import json, sys
 wanted = {
-    sys.argv[1]: ["command(ha-api forecast)"],
-    sys.argv[2]: ["Bash(ha-api forecast*)"],
+    sys.argv[1]: ["command(ha-api forecast)", "command(ha-followup)"],
+    # "//" = absolute path in Claude Code rules ("/data/..." would be relative to the settings file).
+    # One-shot runs cannot ask for approval, and python3/curl were already allowed, so plain "Bash" adds
+    # no capability; Home Assistant access stays guarded by the bridge's shadow mode.
+    sys.argv[2]: [
+        "Bash(ha-api forecast*)",
+        "Bash(ha-followup*)",
+        "Bash",
+        "Write(//data/workspace/**)",
+        "Edit(//data/workspace/**)",
+    ],
 }
 for path, entries in wanted.items():
     try:

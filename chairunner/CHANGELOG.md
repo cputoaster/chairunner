@@ -4,6 +4,16 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2] - 2026-12-14
+
+### Added
+- **`allowed_entities` option:** single entities the agent may control in shadow mode without allowing their whole domain (e.g. one cover, not every cover). A call passes only if every entity it targets is listed and belongs to the service's domain; area/device/label/`all` targets are refused.
+- **`ha-followup --in 15m "<prompt>"`:** a one-shot session can ask the runner to start a new session later (e.g. to close a window it opened); max 24 h.
+
+### Fixed
+- **Claude Code permissions:** the workspace write rules used `/data/workspace/**`, which Claude Code reads as relative to the settings file, so writes to the workspace (e.g. `shadow_log.jsonl`) were denied; now `//data/workspace/**`. Plain `Bash` is allowed, because one-shot runs cannot ask for approval and `python3`/`curl` were already allowed; Home Assistant access stays guarded by the bridge. Existing settings get the new entries on start.
+- **Runner state:** the runner reloads its state before each step, so a baseline saved by a manual `runner.py --run-job` is not overwritten.
+
 ## [0.5.1] - 2026-12-14
 
 ### Added

@@ -65,6 +65,13 @@ configuration:
     description: >-
       Home Assistant service domains permitted while Bridge Mode is set to
       shadow.
+  allowed_entities:
+    name: Allowed Entities (Shadow Mode)
+    description: >-
+      Single entities the agent may control in shadow mode without allowing
+      their whole domain (e.g. one cover instead of every cover). A service
+      call passes only if every entity it targets is listed here and belongs
+      to the service's domain; calls by area, device or label are refused.
   allowed_events:
     name: Allowed Events (Shadow Mode)
     description: >-
