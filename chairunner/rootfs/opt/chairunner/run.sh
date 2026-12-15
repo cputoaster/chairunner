@@ -140,7 +140,7 @@ wanted = {
     sys.argv[1]: ["command(ha-api forecast)", "command(ha-followup)"],
     # "//" = absolute path in Claude Code rules ("/data/..." would be relative to the settings file).
     # One-shot runs cannot ask for approval, and python3/curl were already allowed, so plain "Bash" adds
-    # no capability; Home Assistant access stays guarded by the bridge's shadow mode.
+    # no capability; Home Assistant access stays guarded by the bridge's restricted write mode.
     sys.argv[2]: [
         "Bash(ha-api forecast*)",
         "Bash(ha-followup*)",
@@ -187,7 +187,7 @@ ln -sfn AGENTS.md /data/workspace/CLAUDE.md
 ln -sfn AGENTS.md /data/workspace/GEMINI.md
 
 # 6. Start ha_bridge.py with SUPERVISOR_TOKEN in its own environment
-echo "[ChaiRunner] Starting HA WebSocket + shadow proxy bridge on 127.0.0.1:8765..."
+echo "[ChaiRunner] Starting HA WebSocket + write-guarding proxy bridge on 127.0.0.1:8765..."
 /opt/chairunner/venv/bin/python3 /opt/chairunner/ha_bridge.py &
 BRIDGE_PID=$!
 

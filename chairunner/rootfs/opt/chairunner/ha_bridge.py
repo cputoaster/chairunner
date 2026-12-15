@@ -1,5 +1,5 @@
 #!/opt/chairunner/venv/bin/python3
-"""ChaiRunner HA Bridge: WebSocket event listener + shadow-enforcing HTTP proxy."""
+"""ChaiRunner HA Bridge: WebSocket event listener + write-guarding HTTP proxy (restricted write mode)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ SAFE_ATTR_KEYS = (
 def load_options(options_path: str | Path) -> dict[str, Any]:
     """Load ChaiRunner add-on options JSON with safe defaults."""
     defaults: dict[str, Any] = {
-        "mode": "shadow",
+        "mode": "restricted_write",
         "allowed_service_domains": ["persistent_notification"],
         "allowed_events": [],
         "event_coalesce_seconds": 30,
@@ -77,11 +77,22 @@ class OptionsStore:
         return self._cached
 
 
+RESTRICTED = "restricted_write"
+LEGACY_MODES = {"shadow": RESTRICTED}  # old name (before 0.6.5), still accepted
+
+
+def normalize_mode(raw: Any) -> str:
+    """'active' forwards every write; anything else (incl. the old name 'shadow') is restricted write."""
+    mode = str(raw or RESTRICTED).strip().lower()
+    mode = LEGACY_MODES.get(mode, mode)
+    return "active" if mode == "active" else RESTRICTED
+
+
 def is_service_allowed(
     domain: str, options: dict[str, Any]
 ) -> tuple[bool, list[str]]:
-    """Enforce shadow mode service domain allowlist."""
-    mode = str(options.get("mode") or "shadow").strip().lower()
+    """Restricted write: only allowlisted service domains pass."""
+    mode = normalize_mode(options.get("mode"))
     allowed_raw = options.get("allowed_service_domains") or []
     allowed = [str(d).strip() for d in allowed_raw if str(d).strip()]
     if mode == "active":
@@ -114,7 +125,7 @@ def _service_entity_ids(body: Any) -> list[str] | None:
 
 
 def is_entity_call_allowed(domain: str, body: Any, options: dict[str, Any]) -> bool:
-    """Shadow-mode exception: a call is allowed when every entity it targets is listed in allowed_entities
+    """Restricted-write exception: a call is allowed when every entity it targets is listed in allowed_entities
     and belongs to the service's domain (e.g. cover.open_cover on cover.roof_window)."""
     allowed = {str(e).strip() for e in (options.get("allowed_entities") or []) if str(e).strip()}
     ids = _service_entity_ids(body)
@@ -126,8 +137,8 @@ def is_entity_call_allowed(domain: str, body: Any, options: dict[str, Any]) -> b
 def is_event_allowed(
     event_type: str, options: dict[str, Any]
 ) -> tuple[bool, list[str]]:
-    """Enforce shadow mode event allowlist for ha-api fire-event."""
-    mode = str(options.get("mode") or "shadow").strip().lower()
+    """Restricted write: only allowlisted events pass ha-api fire-event."""
+    mode = normalize_mode(options.get("mode"))
     allowed_raw = options.get("allowed_events") or []
     allowed = [str(e).strip() for e in allowed_raw if str(e).strip()]
     if mode == "active":
@@ -308,7 +319,7 @@ class HABridgeApp:
             {
                 "ok": True,
                 "ws_connected": self.ws_connected,
-                "mode": opts.get("mode", "shadow"),
+                "mode": normalize_mode(opts.get("mode")),
                 "allowed_service_domains": opts.get("allowed_service_domains", []),
                 "allowed_entities": opts.get("allowed_entities", []),
                 "allowed_events": opts.get("allowed_events", []),
@@ -402,7 +413,7 @@ class HABridgeApp:
             )
 
     async def handle_forecast(self, request: web.Request) -> web.Response:
-        """Read-only weather.get_forecasts (returns data, changes nothing, so shadow mode allows it)."""
+        """Read-only weather.get_forecasts (returns data, changes nothing, so restricted write allows it)."""
         entity_id = request.match_info["entity_id"]
         fc_type = request.query.get("type", "hourly")
         if not entity_id.startswith("weather.") or fc_type not in ("hourly", "daily", "twice_daily"):
@@ -429,17 +440,17 @@ class HABridgeApp:
             logger.info("Allowed %s.%s on allowed_entities %s", domain, service, _service_entity_ids(body))
         if not allowed:
             logger.warning(
-                "Blocked service call %s.%s in shadow mode (allowed=%s)",
+                "Blocked service call %s.%s in restricted write mode (allowed=%s)",
                 domain,
                 service,
                 allowlist,
             )
             return web.json_response(
                 {
-                    "error": "blocked_by_shadow_mode",
+                    "error": "blocked_by_restricted_write",
                     "message": (
-                        f"Service '{domain}.{service}' is blocked while ChaiRunner is in "
-                        f"'{opts.get('mode', 'shadow')}' mode."
+                        f"Service '{domain}.{service}' is not allowed in restricted write mode "
+                        "(not in the allowlists)."
                     ),
                     "domain": domain,
                     "service": service,
@@ -457,16 +468,16 @@ class HABridgeApp:
         allowed, allowlist = is_event_allowed(event_type, opts)
         if not allowed:
             logger.warning(
-                "Blocked event %s in shadow mode (allowed_events=%s)",
+                "Blocked event %s in restricted write mode (allowed_events=%s)",
                 event_type,
                 allowlist,
             )
             return web.json_response(
                 {
-                    "error": "blocked_by_shadow_mode",
+                    "error": "blocked_by_restricted_write",
                     "message": (
-                        f"Event '{event_type}' is blocked while ChaiRunner is in "
-                        f"'{opts.get('mode', 'shadow')}' mode."
+                        f"Event '{event_type}' is not allowed in restricted write mode "
+                        "(not in the allowlists)."
                     ),
                     "event_type": event_type,
                     "allowed_events": allowlist,

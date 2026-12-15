@@ -1,5 +1,5 @@
 name: "ChaiRunner"
-version: "0.6.4"
+version: "0.6.5"
 slug: "chairunner"
 description: "Guarded Home Assistant REST/WebSocket to AI CLI bridge (Antigravity, Claude Code, OpenCode, or custom)"
 url: "https://github.com/cputoaster/chairunner"
@@ -21,7 +21,7 @@ options:
   agent_profile: antigravity
   model: "gemini-pro-orchestrator-neon"
   runner_mode: jobs
-  mode: shadow
+  mode: restricted_write
   allowed_service_domains:
     - persistent_notification
   allowed_entities: []
@@ -46,7 +46,7 @@ schema:
   local_llm_api_key: password?
   extra_env:
     - str
-  mode: list(shadow|active)
+  mode: list(restricted_write|active|shadow)
   allowed_service_domains:
     - str
   allowed_entities:

@@ -221,7 +221,7 @@ class TestEventFilterAndWaiter(unittest.TestCase):
         self.assertIn("qwen4-32b", provider["models"])
 
 
-class TestShadowProxy(AioHTTPTestCase):
+class TestRestrictedWriteProxy(AioHTTPTestCase):
     async def get_application(self) -> web.Application:
         self.tmp_dir = tempfile.TemporaryDirectory()
         tmp_path = Path(self.tmp_dir.name)
@@ -289,6 +289,16 @@ class TestShadowProxy(AioHTTPTestCase):
         await self.upstream_runner.cleanup()
         self.tmp_dir.cleanup()
 
+    def test_mode_names(self) -> None:
+        norm = ha_bridge.normalize_mode
+        self.assertEqual(norm("restricted_write"), "restricted_write")
+        self.assertEqual(norm("shadow"), "restricted_write")  # old name keeps working
+        self.assertEqual(norm(None), "restricted_write")
+        self.assertEqual(norm("ACTIVE "), "active")
+        self.assertEqual(norm("typo"), "restricted_write")  # unknown values never open writes
+        self.assertFalse(ha_bridge.is_service_allowed("light", {"mode": "shadow"})[0])
+        self.assertTrue(ha_bridge.is_service_allowed("light", {"mode": "active"})[0])
+
     async def test_history_asks_for_the_whole_window(self) -> None:
         from datetime import datetime as dt, timezone as tzm
         resp = await self.client.get("/ha/history/sensor.x?hours=48")
@@ -300,22 +310,22 @@ class TestShadowProxy(AioHTTPTestCase):
         self.assertLess(abs((dt.now(tzm.utc) - end).total_seconds()), 30)
         self.assertEqual(query["filter_entity_id"], "sensor.x")
 
-    async def test_shadow_mode_blocks_and_allows_services(self) -> None:
+    async def test_restricted_write_blocks_and_allows_services(self) -> None:
         # Ping forwards auth header
         resp = await self.client.get("/ha/ping")
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.upstream_calls[-1][2], "Bearer secret-test-token")
 
-        # Disallowed domain blocked with 403 in shadow mode
+        # Disallowed domain blocked with 403 in restricted write mode
         resp = await self.client.post(
             "/ha/services/number/set_value",
             json={"entity_id": "number.test", "value": 1},
         )
         self.assertEqual(resp.status, 403)
         body = await resp.json()
-        self.assertEqual(body["error"], "blocked_by_shadow_mode")
+        self.assertEqual(body["error"], "blocked_by_restricted_write")
 
-        # Allowlisted persistent_notification passes in shadow mode
+        # Allowlisted persistent_notification passes in restricted write mode
         resp = await self.client.post(
             "/ha/services/persistent_notification/create",
             json={"title": "Hi", "message": "Shadow OK"},
@@ -359,17 +369,17 @@ class TestShadowProxy(AioHTTPTestCase):
         )
         self.assertEqual(resp.status, 200)
 
-    async def test_shadow_mode_blocks_and_allows_events(self) -> None:
-        # Disallowed event blocked with 403 in shadow mode
+    async def test_restricted_write_blocks_and_allows_events(self) -> None:
+        # Disallowed event blocked with 403 in restricted write mode
         resp = await self.client.post(
             "/ha/events/disallowed_event",
             json={"foo": "bar"},
         )
         self.assertEqual(resp.status, 403)
         body = await resp.json()
-        self.assertEqual(body["error"], "blocked_by_shadow_mode")
+        self.assertEqual(body["error"], "blocked_by_restricted_write")
 
-        # Allowlisted event passes in shadow mode
+        # Allowlisted event passes in restricted write mode
         resp = await self.client.post(
             "/ha/events/allowed_plan_event",
             json={"created": "2026-12-11T12:00+01:00"},
@@ -802,7 +812,7 @@ class WatchdogTests(unittest.TestCase):
 
 
 class TestAllowedEntities(unittest.TestCase):
-    OPTS = {"mode": "shadow", "allowed_service_domains": ["notify"], "allowed_entities": ["cover.roof_window"]}
+    OPTS = {"mode": "restricted_write", "allowed_service_domains": ["notify"], "allowed_entities": ["cover.roof_window"]}
 
     def test_listed_entity_allowed(self):
         allow = ha_bridge.is_entity_call_allowed

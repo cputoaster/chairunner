@@ -57,26 +57,28 @@ configuration:
   mode:
     name: Bridge Mode
     description: >-
-      In shadow mode, ha-api call-service blocks all domains not listed in
-      Allowed Service Domains (HTTP 403). In active mode, all service calls are
-      forwarded.
+      Restricted write (default): the agent reads everything, but may only
+      call services in Allowed Service Domains, control Allowed Entities and
+      fire Allowed Events (anything else gets HTTP 403). Active: all service
+      calls and events are forwarded. "shadow" is the old name of restricted
+      write and still works.
   allowed_service_domains:
-    name: Allowed Service Domains (Shadow Mode)
+    name: Allowed Service Domains (Restricted Write)
     description: >-
       Home Assistant service domains permitted while Bridge Mode is set to
-      shadow.
+      restricted write.
   allowed_entities:
-    name: Allowed Entities (Shadow Mode)
+    name: Allowed Entities (Restricted Write)
     description: >-
-      Single entities the agent may control in shadow mode without allowing
+      Single entities the agent may control in restricted write mode without allowing
       their whole domain (e.g. one cover instead of every cover). A service
       call passes only if every entity it targets is listed here and belongs
       to the service's domain; calls by area, device or label are refused.
   allowed_events:
-    name: Allowed Events (Shadow Mode)
+    name: Allowed Events (Restricted Write)
     description: >-
       Home Assistant event types permitted via ha-api fire-event while Bridge
-      Mode is set to shadow.
+      Mode is set to restricted write.
   event_coalesce_seconds:
     name: Event Coalesce Window (seconds)
     description: >-

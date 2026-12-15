@@ -1,7 +1,7 @@
 #!/opt/chairunner/venv/bin/python3
 """Stateless periodic anomaly watchdog for ChaiRunner.
 
-Polls Home Assistant states via the local ChaiRunner shadow bridge, computes
+Polls Home Assistant states via the local ChaiRunner bridge, computes
 short-window deltas from an in-memory ring buffer, runs a zero-token local
 pre-gate using live-reloaded rules from /data/workspace/watchdog.json, asks a
 stateless AI CLI invocation only when needed, cleans up the ephemeral

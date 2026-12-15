@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.5] - 2026-12-15
+
+### Changed
+- **"Shadow mode" is now called "restricted write"** (`mode: restricted_write`), because it does let the agent operate what you allow (`allowed_service_domains`, `allowed_entities`, `allowed_events`); only everything else is refused. The old value `shadow` is still accepted and means the same; unknown values also count as restricted write. A refused call now returns `"error": "blocked_by_restricted_write"`.
+
 ## [0.6.4] - 2026-12-15
 
 ### Added

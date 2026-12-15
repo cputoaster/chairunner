@@ -2,12 +2,12 @@
 
 You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home Assistant APIs to your CLI session.
 
-## Boundaries & Shadow Mode
+## Boundaries & Restricted Write Mode
 
 - You do **not** have `/config` filesystem access or `SUPERVISOR_TOKEN`.
 - All Home Assistant access goes through `ha-api`, which talks to a local bridge (`127.0.0.1:8765`).
 - Check your current mode anytime with `ha-api health`.
-- In `shadow` mode, `ha-api call-service` blocks all domains not listed in `allowed_service_domains` (except calls whose target entities are all listed in `allowed_entities`; name them with `entity_id`) and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
+- In `restricted_write` mode (formerly `shadow`), `ha-api call-service` blocks all domains not listed in `allowed_service_domains` (except calls whose target entities are all listed in `allowed_entities`; name them with `entity_id`) and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/shadow_log.jsonl` instead.
 
 ## Available Home Assistant Commands (`ha-api`)
 
@@ -37,7 +37,7 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 ## Handling Events
 
 Events come as JSON (`{"events": [...]}` from `ha-wait-event`, or in the runner's prompt):
-- Inspect relevant states/history via `ha-api`, append your analysis or shadow recommendation to
+- Inspect relevant states/history via `ha-api`, append your analysis or recommendation to
   `/data/workspace/shadow_log.jsonl`, and notify (via `ha-api notify` or an allowed `notify` service) only if
   something is actionable.
 - If an event has `type == "watchdog_anomaly"`, verify the finding against current HA states/history before alerting

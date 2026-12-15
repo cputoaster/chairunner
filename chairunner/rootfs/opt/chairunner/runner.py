@@ -3,7 +3,7 @@
 
 A single long-lived agent session re-reads its whole (ever-growing) conversation on every wake-up, which is what
 burns through CLI quotas. The runner instead starts a new one-shot session (`claude -p` / `agy -p`) for each
-job or event batch; durable knowledge lives in the workspace files (AGENTS.md, HOME.md, memory/, shadow_log.jsonl).
+job or event batch; durable knowledge lives in the workspace files (AGENTS.md, HOME.md, memory/, shadow_log.jsonl = decision log).
 
 Configuration: /data/workspace/jobs.json (live-reloaded on every loop, deep-merged on DEFAULT_CONFIG):
   jobs[]:   {"name", "cron" (5 fields, local time), "prompt", "model": "plan"|"light"|<model name>,
@@ -695,7 +695,7 @@ def resolve_model(choice: str | None, profile: str, opts: dict[str, Any]) -> str
 # One-shot runs cannot answer "ask" prompts, so they must not inherit the interactive session's user settings
 # (switching that session to auto mode, for example, rewrites them with "ask" rules, which a one-shot run
 # treats as "deny"). They load only the workspace's project settings plus ChaiRunner's own fixed allowlist;
-# what may actually change in Home Assistant is still decided by the bridge (shadow mode, allowed domains
+# what may actually change in Home Assistant is still decided by the bridge (restricted write mode, allowed domains
 # and entities).
 ONESHOT_SETTINGS_FILE = os.environ.get("CHAIRUNNER_ONESHOT_SETTINGS", "/opt/chairunner/oneshot-settings.json")
 ONESHOT_SETTINGS_ARGS = ["--setting-sources", "project,local", "--settings", ONESHOT_SETTINGS_FILE]
@@ -788,7 +788,7 @@ def extract_actions(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
             actions.append({
                 "command": command[:1000],
                 "result": str(res.get("text") or "")[:500],
-                "error": res.get("is_error") or "blocked_by_shadow_mode" in str(res.get("text") or ""),
+                "error": res.get("is_error") or any(m in str(res.get("text") or "") for m in ("blocked_by_restricted_write", "blocked_by_shadow_mode")),
             })
     return actions
 
@@ -848,7 +848,7 @@ def build_events_prompt(pending: list[dict[str, Any]], state: dict[str, Any], no
         ONE_SHOT_RULES,
         "## Task\nHandle these events as AGENTS.md describes for ha-wait-event results: check the relevant states "
         "and history with ha-api, verify every watchdog_anomaly against current data before alerting (filter false "
-        "positives), act or record shadow recommendations, and notify only when something is actionable.",
+        "positives), act or record recommendations in the decision log, and notify only when something is actionable.",
     ]
     if recent:
         parts.append(

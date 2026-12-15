@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ChaiRunner HA API client CLI (talks strictly to the local shadow bridge)."""
+"""ChaiRunner HA API client CLI (talks strictly to the local write-guarding bridge)."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("health", help="Show ChaiRunner bridge health and shadow config")
+    sub.add_parser("health", help="Show ChaiRunner bridge health, mode and allowlists")
     sub.add_parser("ping", help="Verify Home Assistant Core API connectivity")
 
     p_get = sub.add_parser("get", help="Get a single entity state")
@@ -83,12 +83,12 @@ def main(argv: list[str] | None = None) -> int:
     p_fc.add_argument("entity_id")
     p_fc.add_argument("--type", dest="fc_type", default="hourly", choices=["hourly", "daily", "twice_daily"])
 
-    p_svc = sub.add_parser("call-service", help="Call a Home Assistant service (subject to shadow mode)")
+    p_svc = sub.add_parser("call-service", help="Call a Home Assistant service (subject to restricted write)")
     p_svc.add_argument("domain")
     p_svc.add_argument("service")
     p_svc.add_argument("--json", dest="payload", default="{}", help="JSON service data object")
 
-    p_evt = sub.add_parser("fire-event", help="Fire a Home Assistant event (subject to shadow mode)")
+    p_evt = sub.add_parser("fire-event", help="Fire a Home Assistant event (subject to restricted write)")
     p_evt.add_argument("event_type")
     p_evt.add_argument("--json", dest="payload", default="{}", help="JSON event data object")
 
