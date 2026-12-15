@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.4] - 2026-12-15
+
+### Added
+- **Script jobs:** a `jobs.json` job with `command` instead of `prompt` runs a workspace script on its cron schedule without any AI (0 tokens), with a timeout (`timeout_minutes`, default 10). Output and exit status go to the Activity tab ("script (no AI)"); `"record": "failures"` keeps successful runs out of it. Lets the AI maintain scripts (e.g. data collection, a model it tunes) that run cheaply between AI runs.
+
 ## [0.6.3] - 2026-12-15
 
 ### Added

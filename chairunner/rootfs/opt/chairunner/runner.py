@@ -859,6 +859,56 @@ def build_events_prompt(pending: list[dict[str, Any]], state: dict[str, Any], no
     return "\n\n".join(parts)
 
 
+MAX_SCRIPT_OUTPUT = 4000
+
+
+def run_script_job(
+    job: dict[str, Any],
+    timeout_s: int,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> tuple[bool, str]:
+    """Run a job's `command` (list = argv, string = sh -c) in the workspace, without any AI (0 tokens).
+
+    Its last output line becomes the Activity headline. `"record": "failures"` keeps successful runs out of the
+    Activity log (useful for hourly data collection); failures are always recorded.
+    """
+    name = str(job.get("name"))
+    command = job.get("command")
+    argv = ["sh", "-c", command] if isinstance(command, str) else [str(a) for a in command or []]
+    started = time.time()
+    try:
+        proc = runner(
+            argv,
+            cwd=str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            stdin=subprocess.DEVNULL,
+        )
+        ok, code = proc.returncode == 0, proc.returncode
+        output = ((proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")).strip()
+    except subprocess.TimeoutExpired:
+        ok, code, output = False, None, f"timed out after {timeout_s} s"
+    except OSError as exc:
+        ok, code, output = False, None, f"could not start: {exc}"
+    duration = round(time.time() - started, 1)
+    lines = [l.strip() for l in output.splitlines() if l.strip()]
+    last = lines[-1][:200] if lines else ("done" if ok else "failed")
+    log(f"script {name}: {'ok' if ok else 'FAILED'} in {duration}s (exit {code}): {last}")
+    if not ok or str(job.get("record") or "all") != "failures":
+        activity.record(
+            "runner",
+            "script",
+            f"Script {name}: {last}" if ok else f"Script {name} failed: {last}",
+            ok=ok,
+            exit_code=code,
+            duration_s=duration,
+            command=" ".join(argv) if not isinstance(command, str) else command,
+            output=output[-MAX_SCRIPT_OUTPUT:],
+        )
+    return ok, output
+
+
 def run_agent(
     profile: str,
     prompt: str,
@@ -1053,6 +1103,12 @@ class Runner:
     def run_job(self, item: dict[str, Any], cfg: dict[str, Any], opts: dict[str, Any], now_ts: float, tz) -> None:
         job = item["job"]
         name = str(job.get("name"))
+        if job.get("command"):
+            if self.dry_run:
+                log(f"[dry-run] script {name}: {job.get('command')}")
+                return
+            run_script_job(job, int(float(job.get("timeout_minutes", 10)) * 60))
+            return
         pc = cfg.get("precheck") or {}
         baselines = self.state.setdefault("baselines", {})
         reasons: list[str] = []

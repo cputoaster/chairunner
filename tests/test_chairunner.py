@@ -1132,6 +1132,44 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(facts["tariffs"], {"2026-12-14": 96, "2026-12-15": 0})
         self.assertEqual(facts["weather_source"], "weather.x (Source: Example)")
 
+    def test_script_job_runs_without_ai_and_records_activity(self):
+        import subprocess as sp
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            old_ws, old_act = runner.WORKSPACE_DIR, runner.activity.ACTIVITY_PATH
+            runner.WORKSPACE_DIR = Path(tmp)
+            runner.activity.ACTIVITY_PATH = Path(tmp) / "activity.jsonl"
+            try:
+                ok, out = runner.run_script_job({"name": "collect", "command": "pwd; echo saved 24 rows"}, 30)
+                self.assertTrue(ok)
+                self.assertEqual(Path(out.splitlines()[0]).resolve(), Path(tmp).resolve())
+                rows = [json.loads(l) for l in (Path(tmp) / "activity.jsonl").read_text().splitlines()]
+                self.assertEqual(rows[-1]["kind"], "script")
+                self.assertEqual(rows[-1]["headline"], "Script collect: saved 24 rows")
+                # successful runs can stay out of the Activity log; failures are always recorded
+                ok, _ = runner.run_script_job({"name": "quiet", "command": ["true"], "record": "failures"}, 30)
+                self.assertTrue(ok)
+                ok, _ = runner.run_script_job({"name": "quiet", "command": ["false"], "record": "failures"}, 30)
+                self.assertFalse(ok)
+                ok, out = runner.run_script_job({"name": "slow", "command": "sleep 5"}, 1)
+                self.assertFalse(ok)
+                self.assertIn("timed out", out)
+                rows = [json.loads(l) for l in (Path(tmp) / "activity.jsonl").read_text().splitlines()]
+                self.assertEqual([r["headline"].split(":")[0] for r in rows],
+                                 ["Script collect", "Script quiet failed", "Script slow failed"])
+                # run_job dispatches command jobs to the script runner, never to the AI
+                r = runner.Runner(dry_run=False)
+                called = []
+                orig = runner.run_agent
+                runner.run_agent = lambda *a, **k: called.append(a) or (True, {})
+                try:
+                    r.run_job({"job": {"name": "x", "command": ["true"]}, "attempts": 0}, {}, {}, 0.0, self.TZ)
+                finally:
+                    runner.run_agent = orig
+                self.assertEqual(called, [])
+            finally:
+                runner.WORKSPACE_DIR, runner.activity.ACTIVITY_PATH = old_ws, old_act
+
     def test_tariff_sources_switch_by_date(self):
         from datetime import datetime as dt, timezone as tzm
         # an old feed ends on Dec 31, its replacement starts Jan 1; each day uses only the feed valid then

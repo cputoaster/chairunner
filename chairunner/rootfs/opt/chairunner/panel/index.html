@@ -119,7 +119,7 @@ function fmtDay(e) {
 }
 function sourceLabel(e) {
   if (e.source === "watchdog") return e.kind === "quiet" ? "watchdog (no AI)" : "watchdog AI";
-  return {job: "job", events: "alert run", skipped: "job skipped", suppressed: "alert dropped"}[e.kind] || e.source;
+  return {job: "job", events: "alert run", skipped: "job skipped", suppressed: "alert dropped", script: "script (no AI)"}[e.kind] || e.source;
 }
 function list(items) {
   if (!items || !items.length) return "";
@@ -146,6 +146,8 @@ function details(e) {
     h += section("What it changed or sent", para("Nothing (no service calls, events, notifications or follow-ups)."));
   }
   h += section("Result", para(e.result));
+  if (e.command) h += section("Command", `<pre>${esc(e.command)}</pre>`);
+  if (e.output) h += section("Output", `<pre>${esc(e.output)}</pre>`);
   if (e.facts) h += section("Plan inputs checked", `<pre>${esc(JSON.stringify(e.facts, null, 1))}</pre>`);
   if (e.event) h += section("Alert", `<pre>${esc(JSON.stringify(e.event, null, 1))}</pre>`);
   if (e.error) h += section("Error", `<pre>${esc(e.error)}</pre>`);
