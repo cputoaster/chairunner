@@ -333,11 +333,13 @@ class HABridgeApp:
         except ValueError:
             return web.json_response({"error": "invalid_hours"}, status=400)
         hours = max(0.1, min(hours, 720.0))
-        start = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        now = datetime.now(timezone.utc)
+        start = (now - timedelta(hours=hours)).isoformat()
+        # end_time is required: without it Home Assistant returns only the 24 h after the start
         return await self._proxy_rest(
             "GET",
             f"/history/period/{start}",
-            params={"filter_entity_id": entity_id, "minimal_response": ""},
+            params={"filter_entity_id": entity_id, "minimal_response": "", "end_time": now.isoformat()},
         )
 
     async def handle_template(self, request: web.Request) -> web.Response:

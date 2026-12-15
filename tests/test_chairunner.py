@@ -260,8 +260,13 @@ class TestShadowProxy(AioHTTPTestCase):
             )
             return web.json_response({"message": f"Event {ev} fired."})
 
+        async def mock_history(request: web.Request) -> web.Response:
+            self.upstream_calls.append(("GET", request.path, dict(request.query)))
+            return web.json_response([[]])
+
         upstream = web.Application()
         upstream.router.add_get("/", mock_ping)
+        upstream.router.add_get("/history/period/{start}", mock_history)
         upstream.router.add_post("/services/{domain}/{service}", mock_service)
         upstream.router.add_post("/events/{event_type}", mock_event)
         self.upstream_runner = web.AppRunner(upstream)
@@ -283,6 +288,17 @@ class TestShadowProxy(AioHTTPTestCase):
         await super().asyncTearDown()
         await self.upstream_runner.cleanup()
         self.tmp_dir.cleanup()
+
+    async def test_history_asks_for_the_whole_window(self) -> None:
+        from datetime import datetime as dt, timezone as tzm
+        resp = await self.client.get("/ha/history/sensor.x?hours=48")
+        self.assertEqual(resp.status, 200)
+        method, path, query = self.upstream_calls[-1]
+        start = dt.fromisoformat(path.rsplit("/", 1)[1])
+        end = dt.fromisoformat(query["end_time"])
+        self.assertAlmostEqual((end - start).total_seconds(), 48 * 3600, delta=5)
+        self.assertLess(abs((dt.now(tzm.utc) - end).total_seconds()), 30)
+        self.assertEqual(query["filter_entity_id"], "sensor.x")
 
     async def test_shadow_mode_blocks_and_allows_services(self) -> None:
         # Ping forwards auth header
@@ -1139,6 +1155,74 @@ class TestRunner(unittest.TestCase):
         facts = runner.collect_facts(only_old, dt(2026, 12, 31, 17, 0, tzinfo=tzm.utc), self.TZ,
                                      states_fn=lambda: {}, forecast_fn=lambda e: [], tariff_fn=lambda s, d, tz: 96)
         self.assertEqual(facts["tariffs"]["2027-01-01"], 0)
+
+    def test_tariff_day_downloaded_once_and_flat_rejected(self):
+        import io
+        import tempfile
+        from datetime import date as d, datetime as dt, timezone as tzm
+        calls = []
+        payload = {}
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            return Resp(json.dumps(payload["body"]).encode())
+
+        def day_prices(values):
+            return {"publication": "p", "prices": [{"start": f"t{i}", "price": [{"unit": "kWh", "value": v}]}
+                                                   for i, v in enumerate(values)]}
+
+        old_open, old_dir = runner.urllib.request.urlopen, runner.TARIFF_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            runner.urllib.request.urlopen = fake_urlopen
+            runner.TARIFF_DIR = Path(tmp)
+            try:
+                src = {"name": "day ahead", "url": "https://t.example/?d={date}", "list_key": "prices",
+                       "reject_flat": True, "_min_entries": 4}
+                day = d(2026, 12, 16)
+                # not published yet: nothing cached, asked again next time
+                payload["body"] = {"prices": []}
+                self.assertEqual(runner.fetch_tariff_entries(src, day, self.TZ), 0)
+                # a flat placeholder day counts as not published and is not cached
+                payload["body"] = day_prices([0.2] * 4)
+                self.assertEqual(runner.fetch_tariff_entries(src, day, self.TZ), 0)
+                self.assertFalse(runner.tariff_cache_path(src, day).exists())
+                self.assertTrue((Path(tmp) / "2026-12-16" / "day_ahead.flat.json").exists())
+                # real prices: cached, and never downloaded again
+                payload["body"] = day_prices([0.1, 0.3, 0.2, 0.15])
+                self.assertEqual(runner.fetch_tariff_entries(src, day, self.TZ), 4)
+                n = len(calls)
+                payload["body"] = {"prices": []}
+                self.assertEqual(runner.fetch_tariff_entries(src, day, self.TZ), 4)
+                self.assertEqual(len(calls), n)
+                cached = json.loads(runner.tariff_cache_path(src, day).read_text())
+                self.assertTrue(cached["complete"])
+                self.assertEqual(cached["meta"], {"publication": "p"})
+                self.assertEqual(len(cached["entries"]), 4)
+                # a flat feed without reject_flat (e.g. a fixed fee) is legit and cached
+                fee = {"name": "fee", "url": "https://t.example/?d={date}", "list_key": "prices", "_min_entries": 4}
+                payload["body"] = day_prices([0.002] * 4)
+                self.assertEqual(runner.fetch_tariff_entries(fee, day, self.TZ), 4)
+                # the AI is pointed at the downloaded files; config passes tariff_min_entries through
+                note = runner.tariff_cache_note({"tariff_sources": [src, fee]},
+                                                dt(2026, 12, 15, 19, 0, tzinfo=tzm.utc).timestamp(), self.TZ)
+                self.assertIn("2026-12-16 day ahead:", note)
+                self.assertIn("2026-12-16 fee:", note)
+                self.assertIsNone(runner.tariff_cache_note({"tariff_sources": [src]},
+                                                           dt(2026, 12, 20, 9, 0, tzinfo=tzm.utc).timestamp(), self.TZ))
+                seen = []
+                runner.collect_facts({"tariff_sources": [{"name": "a", "url": "u"}], "tariff_min_entries": 90},
+                                     dt(2026, 12, 15, 9, 0, tzinfo=tzm.utc), self.TZ, states_fn=lambda: {},
+                                     forecast_fn=lambda e: [], tariff_fn=lambda s, dd, tz: seen.append(s["_min_entries"]) or 0)
+                self.assertEqual(seen, [90, 90])
+            finally:
+                runner.urllib.request.urlopen, runner.TARIFF_DIR = old_open, old_dir
 
     def test_fetch_tariff_entries_url_and_list_key(self):
         import io

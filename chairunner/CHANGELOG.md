@@ -4,6 +4,15 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.3] - 2026-12-15
+
+### Added
+- **Tariff days are downloaded once:** a complete day from a `tariff_sources` feed is saved in `/data/runner/tariffs/<day>/<name>.json` and not downloaded again; job and event prompts list the saved files for today and tomorrow, so the AI reads them instead of calling the feed itself. The saved days also form a price history.
+- **`reject_flat`** (per tariff source): a day whose entries all carry the same values counts as not published yet and is fetched again on the next check (kept as `<name>.flat.json`).
+
+### Fixed
+- **`ha-api history --hours` over 24 h returned only the first 24 h of the window** (Home Assistant's default end time); the bridge now passes `end_time`, so longer windows reach up to now.
+
 ## [0.6.2] - 2026-12-15
 
 ### Added

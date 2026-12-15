@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import re
 import json
 import os
 import shutil
@@ -43,6 +44,8 @@ WORKSPACE_DIR = Path(os.environ.get("CHAIRUNNER_WORKSPACE", "/data/workspace"))
 JOBS_PATH = Path(os.environ.get("CHAIRUNNER_JOBS", str(WORKSPACE_DIR / "jobs.json")))
 EVENT_QUEUE_PATH = Path(os.environ.get("CHAIRUNNER_EVENT_QUEUE", "/data/events/queue.jsonl"))
 STATE_DIR = Path(os.environ.get("CHAIRUNNER_RUNNER_DIR", "/data/runner"))
+# Day-ahead tariff feeds are downloaded once per day and kept here: <day>/<source name>.json
+TARIFF_DIR = Path(os.environ.get("CHAIRUNNER_TARIFF_DIR", str(STATE_DIR / "tariffs")))
 
 FOLLOWUPS_NAME = "followups.jsonl"
 MAX_FOLLOWUP_MINUTES = 24 * 60
@@ -88,7 +91,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # {date}, "list_key": dotted path to the list of price entries}. A day counts as published once every
         # source returns at least tariff_min_entries entries for it (88 = 15-min slots, allowing for DST).
         # Optional "valid_from" / "valid_until" (YYYY-MM-DD, inclusive) limit a source to the days it applies
-        # to, so a tariff that is replaced at a fixed date can be set up in advance.
+        # to, so a tariff that is replaced at a fixed date can be set up in advance. A complete day is
+        # downloaded once and kept in TARIFF_DIR; "reject_flat": true treats a day whose entries all carry the
+        # same values (a placeholder) as not published yet, so it is fetched again later.
         "tariff_sources": [],
         "tariff_min_entries": 88,
         "horizon_hours": 30,
@@ -268,8 +273,55 @@ def source_valid_on(source: dict[str, Any], day: date) -> bool:
     return True
 
 
+def tariff_cache_path(source: dict[str, Any], day: date) -> Path:
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(source.get("name") or "tariff"))
+    return TARIFF_DIR / day.isoformat() / f"{name}.json"
+
+
+def _numeric_values(item: Any) -> tuple:
+    """All numbers in one price entry, in a stable order (timestamps are strings and drop out)."""
+    out: list[float] = []
+
+    def walk(x: Any) -> None:
+        if isinstance(x, dict):
+            for k in sorted(x):
+                walk(x[k])
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+        elif isinstance(x, (int, float)) and not isinstance(x, bool):
+            out.append(float(x))
+
+    walk(item)
+    return tuple(out)
+
+
+def is_flat(entries: list[Any]) -> bool:
+    """True when every entry carries the same values (e.g. a placeholder day instead of real day-ahead prices)."""
+    return len(entries) >= 2 and len({_numeric_values(e) for e in entries}) == 1
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
 def fetch_tariff_entries(source: dict[str, Any], day: date, tz) -> int:
-    """Number of price entries a configured day-ahead tariff feed returns for one local day."""
+    """Number of price entries a day-ahead tariff feed has for one local day (downloaded once, then cached).
+
+    A day is cached once it is complete (at least `_min_entries` entries) and, with `reject_flat`, not flat.
+    A flat day counts as 0 (not published) and is kept next to the cache as `<name>.flat.json` for reference.
+    """
+    min_entries = int(source.get("_min_entries", 88))
+    path = tariff_cache_path(source, day)
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if cached.get("complete"):
+            return len(cached.get("entries") or [])
+    except (OSError, ValueError, AttributeError):
+        pass
     start = datetime(day.year, day.month, day.day, tzinfo=tz)
     end = start + timedelta(days=1)
     url = str(source["url"]).format(
@@ -280,9 +332,44 @@ def fetch_tariff_entries(source: dict[str, Any], day: date, tz) -> int:
     req = urllib.request.Request(url, headers={"User-Agent": "ChaiRunner"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         data: Any = json.loads(resp.read().decode("utf-8"))
+    meta = {k: v for k, v in data.items() if isinstance(v, (str, int, float))} if isinstance(data, dict) else {}
     for key in [k for k in str(source.get("list_key") or "").split(".") if k]:
         data = data.get(key) if isinstance(data, dict) else None
-    return len(data) if isinstance(data, list) else 0
+    entries = data if isinstance(data, list) else []
+    if len(entries) < min_entries:
+        return len(entries)
+    record = {
+        "source": source.get("name"),
+        "day": day.isoformat(),
+        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "meta": meta,
+        "entries": entries,
+    }
+    if source.get("reject_flat") and is_flat(entries):
+        log(f"tariff source {source.get('name', '?')} {day}: all {len(entries)} entries identical, treated as not published")
+        _write_json_atomic(path.with_name(path.stem + ".flat.json"), {**record, "complete": False, "flat": True})
+        return 0
+    _write_json_atomic(path, {**record, "complete": True})
+    return len(entries)
+
+
+def tariff_cache_note(pc: dict[str, Any], now_ts: float, tz) -> str | None:
+    """Prompt line pointing the AI at the tariff days already downloaded, so it does not fetch them again."""
+    sources = [s for s in (pc.get("tariff_sources") or []) if isinstance(s, dict) and s.get("url")]
+    today = datetime.fromtimestamp(now_ts, tz).date()
+    files = []
+    for day in (today, today + timedelta(days=1)):
+        for source in sources:
+            path = tariff_cache_path(source, day)
+            if source_valid_on(source, day) and path.exists():
+                files.append(f"- {day.isoformat()} {source.get('name')}: {path}")
+    if not files:
+        return None
+    return (
+        "Tariff days already downloaded and checked (complete, placeholders rejected); read these JSON files "
+        "(`entries` = the feed's price list) instead of downloading them again. Days not listed are not "
+        "published yet:\n" + "\n".join(files)
+    )
 
 
 # ---------------------------------------------------------------- plan-input pre-check
@@ -350,7 +437,7 @@ def collect_facts(
             counts = []
             for source in [s for s in sources if source_valid_on(s, day)]:
                 try:
-                    counts.append(tariff_fn(source, day, tz))
+                    counts.append(tariff_fn({**source, "_min_entries": int(pc.get("tariff_min_entries", 88))}, day, tz))
                 except Exception as exc:
                     log(f"tariff source {source.get('name', '?')} {day}: {exc}")
                     counts.append(0)
@@ -996,6 +1083,9 @@ class Runner:
                 )
                 return
         prompt = build_job_prompt(job, reasons, now_ts, tz, (facts or {}).get("weather_source"))
+        note = tariff_cache_note(pc, now_ts, tz)
+        if note:
+            prompt += "\n\n" + note
         model = resolve_model(job.get("model"), str(opts.get("agent_profile") or "antigravity"), opts)
         if self.dry_run:
             log(f"[dry-run] job {name} model={model} reasons={reasons}\n{prompt}")
@@ -1020,6 +1110,9 @@ class Runner:
         pending = self.state.get("pending") or []
         batch = [p for p in pending]
         prompt = build_events_prompt(batch, self.state, now_ts, tz)
+        note = tariff_cache_note(cfg.get("precheck") or {}, now_ts, tz)
+        if note:
+            prompt += "\n\n" + note
         ev_cfg = cfg.get("events") or {}
         model = resolve_model(ev_cfg.get("model"), str(opts.get("agent_profile") or "antigravity"), opts)
         kinds = sorted({p["kind"] for p in batch})
