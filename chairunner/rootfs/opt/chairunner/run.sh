@@ -184,6 +184,13 @@ if [ ! -f /data/workspace/jobs.json ]; then
     cp /opt/chairunner/workspace_seed/jobs.json /data/workspace/jobs.json
 fi
 ln -sfn AGENTS.md /data/workspace/CLAUDE.md
+# The decision log was called shadow_log.jsonl before 0.6.6: move it, and keep the old name pointing to it
+if [ -f /data/workspace/shadow_log.jsonl ] && [ ! -L /data/workspace/shadow_log.jsonl ] && [ ! -e /data/workspace/decision_log.jsonl ]; then
+    mv /data/workspace/shadow_log.jsonl /data/workspace/decision_log.jsonl
+fi
+if [ -e /data/workspace/decision_log.jsonl ] && [ ! -e /data/workspace/shadow_log.jsonl ]; then
+    ln -s decision_log.jsonl /data/workspace/shadow_log.jsonl
+fi
 ln -sfn AGENTS.md /data/workspace/GEMINI.md
 
 # 6. Start ha_bridge.py with SUPERVISOR_TOKEN in its own environment

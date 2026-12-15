@@ -59,7 +59,7 @@ action:
 
 ### Job Runner (`runner_mode: jobs`, default)
 
-A single long-lived agent session re-reads its whole conversation on every wake-up; after a day it can carry 300k+ tokens into every call. In `jobs` mode, `runner.py` instead starts a fresh one-shot session (`claude -p` or `agy -p`, working directory `/data/workspace`, so `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` are loaded) for every scheduled job and every batch of events. Knowledge carried between runs lives in the workspace files (`HOME.md`, `memory/`, `shadow_log.jsonl`). The interactive tmux session starts without a prompt and uses no tokens until you type. Each run's prompt and result are saved in `/data/runner/runs/`, and a one-line summary (duration, turns, cost) goes to the add-on log.
+A single long-lived agent session re-reads its whole conversation on every wake-up; after a day it can carry 300k+ tokens into every call. In `jobs` mode, `runner.py` instead starts a fresh one-shot session (`claude -p` or `agy -p`, working directory `/data/workspace`, so `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` are loaded) for every scheduled job and every batch of events. Knowledge carried between runs lives in the workspace files (`HOME.md`, `memory/`, `decision_log.jsonl`). The interactive tmux session starts without a prompt and uses no tokens until you type. Each run's prompt and result are saved in `/data/runner/runs/`, and a one-line summary (duration, turns, cost) goes to the add-on log.
 
 `/data/workspace/jobs.json` (live-reloaded):
 

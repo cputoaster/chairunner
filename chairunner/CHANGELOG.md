@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.6] - 2026-12-15
+
+### Changed
+- **The agent's decision log is now `decision_log.jsonl`** (was `shadow_log.jsonl`, named after the old mode). On start an existing `shadow_log.jsonl` is moved to the new name, and `shadow_log.jsonl` stays as a link to it, so older notes that mention it keep working.
+
 ## [0.6.5] - 2026-12-15
 
 ### Changed

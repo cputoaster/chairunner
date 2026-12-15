@@ -3,7 +3,7 @@
 
 A single long-lived agent session re-reads its whole (ever-growing) conversation on every wake-up, which is what
 burns through CLI quotas. The runner instead starts a new one-shot session (`claude -p` / `agy -p`) for each
-job or event batch; durable knowledge lives in the workspace files (AGENTS.md, HOME.md, memory/, shadow_log.jsonl = decision log).
+job or event batch; durable knowledge lives in the workspace files (AGENTS.md, HOME.md, memory/, decision_log.jsonl).
 
 Configuration: /data/workspace/jobs.json (live-reloaded on every loop, deep-merged on DEFAULT_CONFIG):
   jobs[]:   {"name", "cron" (5 fields, local time), "prompt", "model": "plan"|"light"|<model name>,
@@ -807,13 +807,13 @@ def _local_str(now_ts: float, tz) -> str:
 
 ONE_SHOT_RULES = (
     "This is a one-shot run in a fresh session; you remember nothing from earlier runs except what is in the "
-    "workspace files. Durable knowledge lives in /data/workspace (HOME.md, schedules.md, memory/, shadow_log.jsonl).\n"
+    "workspace files. Durable knowledge lives in /data/workspace (HOME.md, schedules.md, memory/, decision_log.jsonl).\n"
     "Do NOT start ha-wait-event and do NOT create /schedule jobs, timers or background loops: the ChaiRunner "
     "runner schedules the jobs and delivers events, and it ends this session when you finish. If something must "
     "be checked or undone later (e.g. close a window you opened), run `ha-followup --in 15m \"<what to check or "
     "do, with all context needed>\"`; a new session gets that text at that time.\n"
     "Keep it efficient: read only the history/statistics you need. When done, append one JSON line to "
-    "/data/workspace/shadow_log.jsonl and end with a 1-3 sentence summary of what you did."
+    "/data/workspace/decision_log.jsonl and end with a 1-3 sentence summary of what you did."
 )
 
 
