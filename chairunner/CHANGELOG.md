@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.2] - 2026-12-15
+
+### Added
+- **Tariff sources by date:** a `tariff_sources` entry can have `valid_from` / `valid_until` (YYYY-MM-DD, inclusive). The plan-input check asks each day only the sources valid that day, so a tariff that is replaced at a fixed date (e.g. at the turn of the year) can be configured in advance and switches over by itself.
+
 ## [0.6.1] - 2026-12-14
 
 ### Fixed

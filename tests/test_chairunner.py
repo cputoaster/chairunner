@@ -1116,6 +1116,30 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(facts["tariffs"], {"2026-12-14": 96, "2026-12-15": 0})
         self.assertEqual(facts["weather_source"], "weather.x (Source: Example)")
 
+    def test_tariff_sources_switch_by_date(self):
+        from datetime import datetime as dt, timezone as tzm
+        # an old feed ends on Dec 31, its replacement starts Jan 1; each day uses only the feed valid then
+        pc = {"tariff_sources": [{"name": "old", "url": "u", "valid_until": "2026-12-31"},
+                                 {"name": "new", "url": "u", "valid_from": "2027-01-01"},
+                                 {"name": "fees", "url": "u"}]}
+        asked = []
+
+        def fake(src, d, tz):
+            asked.append((src["name"], d.isoformat()))
+            return 96 if (src["name"] == "new") == (d.year == 2027) or src["name"] == "fees" else 0
+
+        facts = runner.collect_facts(pc, dt(2026, 12, 31, 17, 0, tzinfo=tzm.utc), self.TZ,
+                                     states_fn=lambda: {}, forecast_fn=lambda e: [], tariff_fn=fake)
+        self.assertEqual(facts["tariffs"], {"2026-12-31": 96, "2027-01-01": 96})
+        self.assertNotIn(("new", "2026-12-31"), asked)
+        self.assertNotIn(("old", "2027-01-01"), asked)
+        self.assertTrue(runner.source_valid_on({"valid_from": "bad"}, dt(2027, 1, 1).date()))
+        # a day no source covers counts as unpublished
+        only_old = {"tariff_sources": [{"name": "old", "url": "u", "valid_until": "2026-12-31"}]}
+        facts = runner.collect_facts(only_old, dt(2026, 12, 31, 17, 0, tzinfo=tzm.utc), self.TZ,
+                                     states_fn=lambda: {}, forecast_fn=lambda e: [], tariff_fn=lambda s, d, tz: 96)
+        self.assertEqual(facts["tariffs"]["2027-01-01"], 0)
+
     def test_fetch_tariff_entries_url_and_list_key(self):
         import io
         from datetime import date as d

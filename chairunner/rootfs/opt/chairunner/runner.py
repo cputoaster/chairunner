@@ -87,6 +87,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Day-ahead tariff feeds: {"name", "url" with {start}/{end} (ISO local midnight, URL-encoded) and/or
         # {date}, "list_key": dotted path to the list of price entries}. A day counts as published once every
         # source returns at least tariff_min_entries entries for it (88 = 15-min slots, allowing for DST).
+        # Optional "valid_from" / "valid_until" (YYYY-MM-DD, inclusive) limit a source to the days it applies
+        # to, so a tariff that is replaced at a fixed date can be set up in advance.
         "tariff_sources": [],
         "tariff_min_entries": 88,
         "horizon_hours": 30,
@@ -253,6 +255,19 @@ def fetch_hourly_forecast(entity_id: str) -> list[dict[str, Any]]:
     return list(((resp.get(entity_id) or {}).get("forecast")) or [])
 
 
+def source_valid_on(source: dict[str, Any], day: date) -> bool:
+    """Whether a tariff source applies to a day (optional inclusive valid_from / valid_until dates)."""
+    for key, ok in (("valid_from", lambda d: day >= d), ("valid_until", lambda d: day <= d)):
+        raw = source.get(key)
+        if raw:
+            try:
+                if not ok(date.fromisoformat(str(raw))):
+                    return False
+            except ValueError:
+                log(f"tariff source {source.get('name', '?')}: invalid {key} {raw!r}, ignored")
+    return True
+
+
 def fetch_tariff_entries(source: dict[str, Any], day: date, tz) -> int:
     """Number of price entries a configured day-ahead tariff feed returns for one local day."""
     start = datetime(day.year, day.month, day.day, tzinfo=tz)
@@ -333,13 +348,13 @@ def collect_facts(
     if sources:
         for day in (local_now.date(), local_now.date() + timedelta(days=1)):
             counts = []
-            for source in sources:
+            for source in [s for s in sources if source_valid_on(s, day)]:
                 try:
                     counts.append(tariff_fn(source, day, tz))
                 except Exception as exc:
                     log(f"tariff source {source.get('name', '?')} {day}: {exc}")
                     counts.append(0)
-            tariffs[day.isoformat()] = min(counts)
+            tariffs[day.isoformat()] = min(counts) if counts else 0
     facts["tariffs"] = tariffs
     return facts
 
