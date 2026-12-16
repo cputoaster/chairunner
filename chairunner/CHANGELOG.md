@@ -4,6 +4,16 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.1] - 2026-12-16
+
+### Added
+- **Leased entities:** entities listed in `leased_entities` (glob patterns) can only be changed by the agent with a
+  lease (`ha-api call-service ... --lease-minutes N`). The bridge records the state before the first leased write
+  (or a fixed `lease_restore` value) and restores it when the lease ends, independent of the agent; leases survive
+  add-on restarts, a change by hand ends a lease without a restore, and `ha-api leases` / `ha-api release` list and
+  end them. Leases are mirrored into `sensor.chairunner_leases` so a Home Assistant automation can restore them if
+  the add-on stops. New options `leased_entities`, `lease_max_minutes` (default 240), `lease_restore`.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

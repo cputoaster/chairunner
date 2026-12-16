@@ -79,6 +79,24 @@ configuration:
     description: >-
       Home Assistant event types permitted via ha-api fire-event while Bridge
       Mode is set to restricted write.
+  leased_entities:
+    name: Leased Entities
+    description: >-
+      Entities (glob patterns allowed, e.g. switch.*_heating_valve) the agent may
+      change only with a lease (ha-api call-service ... --lease-minutes N). The
+      bridge remembers the state before and restores it when the lease ends, even
+      if the agent is not running; a change by hand ends the lease without a
+      restore. Listing an entity here allows leased writes in any mode.
+  lease_max_minutes:
+    name: Longest Lease (minutes)
+    description: >-
+      Upper limit for --lease-minutes; longer requests are shortened.
+  lease_restore:
+    name: Fixed Restore Values
+    description: >-
+      Optional "pattern=value" entries (e.g. climate.*_thermostat=heat or
+      number.some_offset=0): restore to this value instead of the state seen before
+      the first leased write.
   event_coalesce_seconds:
     name: Event Coalesce Window (seconds)
     description: >-

@@ -773,7 +773,7 @@ def parse_stream(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return envelope, steps
 
 
-ACTION_MARKERS = ("ha-api call-service", "ha-api fire-event", "ha-api notify", "ha-followup")
+ACTION_MARKERS = ("ha-api call-service", "ha-api fire-event", "ha-api notify", "ha-api release", "ha-followup")
 
 
 def extract_actions(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:

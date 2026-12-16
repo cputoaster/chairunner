@@ -26,7 +26,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install test dependencies
-        run: pip install --no-cache-dir aiohttp
+        run: pip install --no-cache-dir aiohttp cryptography
 
       - name: Run unit tests and shell syntax checks
         run: |

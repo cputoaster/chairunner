@@ -30,6 +30,27 @@ Data: `/data/activity/activity.jsonl` and `/data/runner/runs/`.
 
 To let the agent control one device without opening its whole domain, list the entity in `allowed_entities` (e.g. `cover.roof_window` instead of the `cover` domain, which would include the garage door). A service call passes restricted write only if every entity it targets (`entity_id` or `target.entity_id`) is listed and belongs to the service's domain; calls by area, device, label or `all` are refused. Describe in your workspace instructions when the agent may use it.
 
+### Leased entities (`leased_entities`)
+
+For things that must not stay changed if the agent stops (a valve, a thermostat, a heat pump offset), list them in
+`leased_entities` (glob patterns allowed). The agent can then change them only with a lease:
+`ha-api call-service climate set_hvac_mode --json '{"entity_id":"climate.office","hvac_mode":"off"}' --lease-minutes 60`.
+
+- Before the first leased write the bridge remembers the entity's state (or the fixed value from `lease_restore`,
+  e.g. `climate.*=heat`) and restores it when the lease ends, whether or not the agent is still running.
+  Leases survive add-on restarts (`/data/leases.json`); leases that ran out while the add-on was stopped are
+  restored when it starts. Climate entities are restored last, so a thermostat takes its valve over again.
+- Writing again extends or shortens the lease and keeps the original restore value. `ha-api leases` lists them,
+  `ha-api release <entity_id|all>` restores now.
+- A person changing a leased entity (a state change by another HA user) ends its lease without a restore.
+- `lease_max_minutes` (default 240) caps the length. Supported domains: climate (hvac mode), switch,
+  input_boolean, light, fan, number, input_number, select, input_select, cover.
+- Listing an entity here allows leased writes to it in any mode; without `--lease-minutes` the call is refused
+  (`lease_required`). Calls into a leased entity's domain by area, device or `all` are refused.
+- The bridge mirrors the leases into `sensor.chairunner_leases` (state = number of leases; attributes `heartbeat`
+  and `leases` with each restore call), so a Home Assistant automation can restore them itself if the add-on stops.
+  The sensor is not kept across Home Assistant restarts; the bridge writes it again within 20 seconds.
+
 ## Using `ha-api` and Event Triggers
 
 Available commands inside the agent workspace (`/data/workspace`):
@@ -41,7 +62,8 @@ Available commands inside the agent workspace (`/data/workspace`):
 - `ha-api stats <id1,id2> [--hours 24] [--period hour]` — fetch long-term statistics
 - `ha-api template '<jinja>'` — render a Home Assistant template
 - `ha-api notify --title "..." --message "..."` — create a persistent notification
-- `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
+- `ha-api call-service <domain> <service> --json '{...}' [--lease-minutes N]` — guarded service call (leased entities need `--lease-minutes`)
+- `ha-api leases` / `ha-api release <entity_id|all>` — list leases / end one now and restore
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 - `ha-wait-event [--timeout 3600]` — block until debounced HA events arrive
 

@@ -8,6 +8,10 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - All Home Assistant access goes through `ha-api`, which talks to a local bridge (`127.0.0.1:8765`).
 - Check your current mode anytime with `ha-api health`.
 - In `restricted_write` mode (formerly `shadow`), `ha-api call-service` blocks all domains not listed in `allowed_service_domains` (except calls whose target entities are all listed in `allowed_entities`; name them with `entity_id`) and `ha-api fire-event` blocks all event types not listed in `allowed_events` (returning HTTP 403). Never attempt to bypass shadow mode; record recommendations in `/data/workspace/decision_log.jsonl` instead.
+- Entities in `leased_entities` (see `ha-api health`) can only be changed with a lease: add `--lease-minutes N`.
+  The bridge puts them back when the lease ends, even if you are not running. Choose N as the time you are sure
+  the change is still right (you can renew it by writing again); end early with `ha-api release <entity_id>`.
+  If someone changes the entity by hand, the lease ends without a restore: respect that and do not fight it.
 
 ## Available Home Assistant Commands (`ha-api`)
 
@@ -20,7 +24,8 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - `ha-api template '<jinja>'` — render a Home Assistant Jinja2 template
 - `ha-api notify --title "..." --message "..."` — create a Home Assistant persistent notification
 - `fortknox-notify --title "..." --body "..." [--room <room_id>] [--entity <entity_id>]` — push directly to Fort Knox Android (FCM + local WebSocket, zero HA notification dependency)
-- `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
+- `ha-api call-service <domain> <service> --json '{...}' [--lease-minutes N]` — guarded service call
+- `ha-api leases` / `ha-api release <entity_id|all>` — active leases / restore one now
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 
 ## How You Are Run

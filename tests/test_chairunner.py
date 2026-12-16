@@ -1605,3 +1605,174 @@ class TestFortKnoxBridgeAndNotify(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import leases  # noqa: E402
+
+
+class TestLeaseHelpers(unittest.TestCase):
+    def test_restore_calls(self) -> None:
+        rc = leases.restore_call
+        self.assertEqual(rc("climate.a", "heat")["service"], "set_hvac_mode")
+        self.assertEqual(rc("switch.v", "off")["service"], "turn_off")
+        self.assertIsNone(rc("switch.v", "42"))
+        self.assertEqual(rc("number.o", "-10")["data"]["value"], -10.0)
+        self.assertEqual(rc("cover.c", "35")["data"]["position"], 35)
+        self.assertEqual(rc("cover.c", "closed")["service"], "close_cover")
+        self.assertIsNone(rc("number.o", "unavailable"))
+        self.assertIsNone(rc("vacuum.x", "docked"))
+
+    def test_patterns_and_minutes(self) -> None:
+        opts = {"leased_entities": ["switch.*_valve"], "lease_restore": ["climate.*=heat", "number.o=0"],
+                "lease_max_minutes": 120}
+        self.assertTrue(leases.is_leased("switch.office_valve", opts))
+        self.assertFalse(leases.is_leased("switch.garage", opts))
+        self.assertEqual(leases.fixed_restore_value("climate.x", opts), "heat")
+        self.assertEqual(leases.fixed_restore_value("number.o", opts), "0")
+        self.assertIsNone(leases.fixed_restore_value("switch.office_valve", opts))
+        self.assertEqual(leases.parse_minutes("500", opts), 120)
+        self.assertEqual(leases.parse_minutes("0", opts), 1)
+        self.assertIsNone(leases.parse_minutes(None, opts))
+        self.assertIsNone(leases.parse_minutes("soon", opts))
+
+    def test_store_persists_and_orders_climate_last(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "leases.json"
+            store = leases.LeaseStore(path)
+            store.put("climate.a", restore={"domain": "climate"}, minutes=10, now=0)
+            store.put("switch.a", restore={"domain": "switch"}, minutes=10, now=0)
+            store.put("switch.b", restore={"domain": "switch"}, minutes=60, now=0)
+            store.save()
+            again = leases.LeaseStore(path)
+            self.assertEqual(again.due(now=601), ["switch.a", "climate.a"])
+            # extending keeps the original restore
+            again.put("switch.a", restore={"domain": "other"}, minutes=30, now=600)
+            self.assertEqual(again.get("switch.a")["restore"], {"domain": "switch"})
+            self.assertEqual(again.due(now=700), ["climate.a"])
+
+
+class TestLeasedWrites(AioHTTPTestCase):
+    async def get_application(self) -> web.Application:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        tmp_path = Path(self.tmp_dir.name)
+        self.options_path = tmp_path / "options.json"
+        self.options_path.write_text(json.dumps({
+            "mode": "restricted_write",
+            "allowed_service_domains": ["persistent_notification"],
+            "leased_entities": ["climate.*_thermostat", "switch.*_valve", "number.offset_s2"],
+            "lease_restore": ["number.offset_s2=0"],
+            "lease_max_minutes": 240,
+        }), encoding="utf-8")
+        self.calls: list[tuple[str, dict]] = []
+        self.states = {
+            "climate.office_thermostat": {"entity_id": "climate.office_thermostat", "state": "heat"},
+            "switch.office_valve": {"entity_id": "switch.office_valve", "state": "off"},
+            "switch.dead_valve": {"entity_id": "switch.dead_valve", "state": "unavailable"},
+            "number.offset_s2": {"entity_id": "number.offset_s2", "state": "-10"},
+        }
+        self.published: list[dict] = []
+
+        async def get_state(request: web.Request) -> web.Response:
+            st = self.states.get(request.match_info["entity_id"])
+            return web.json_response(st) if st else web.json_response({"message": "not found"}, status=404)
+
+        async def post_state(request: web.Request) -> web.Response:
+            self.published.append(await request.json())
+            return web.json_response({}, status=201)
+
+        async def service(request: web.Request) -> web.Response:
+            self.calls.append((f"{request.match_info['domain']}.{request.match_info['service']}", await request.json()))
+            return web.json_response([])
+
+        upstream = web.Application()
+        upstream.router.add_get("/states/{entity_id}", get_state)
+        upstream.router.add_post("/states/{entity_id}", post_state)
+        upstream.router.add_post("/services/{domain}/{service}", service)
+        self.upstream_runner = web.AppRunner(upstream)
+        await self.upstream_runner.setup()
+        site = web.TCPSite(self.upstream_runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        os.environ["CHAIRUNNER_ACTIVITY"] = str(tmp_path / "activity.jsonl")
+        activity.ACTIVITY_PATH = tmp_path / "activity.jsonl"
+        self.bridge = ha_bridge.HABridgeApp(
+            supervisor_token="t", ha_api_url=f"http://127.0.0.1:{port}", ha_ws_url="",
+            options_path=self.options_path, queue_path=tmp_path / "queue.jsonl",
+        )
+        return self.bridge.build_web_app()
+
+    async def asyncTearDown(self) -> None:
+        await super().asyncTearDown()
+        await self.upstream_runner.cleanup()
+        self.tmp_dir.cleanup()
+
+    async def test_lease_required_then_granted_and_restored(self) -> None:
+        body = {"entity_id": "climate.office_thermostat", "hvac_mode": "off"}
+        resp = await self.client.post("/ha/services/climate/set_hvac_mode", json=body)
+        self.assertEqual(resp.status, 400)
+        self.assertEqual((await resp.json())["error"], "lease_required")
+        self.assertEqual(self.calls, [])
+
+        resp = await self.client.post("/ha/services/climate/set_hvac_mode?lease_minutes=60", json=body)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.calls[-1], ("climate.set_hvac_mode", body))
+        lease = self.bridge.leases.get("climate.office_thermostat")
+        self.assertEqual(lease["restore"]["data"]["hvac_mode"], "heat")
+        self.assertTrue(self.published and self.published[-1]["state"] == 1)
+
+        # lease_minutes in the body works too and is not forwarded
+        resp = await self.client.post("/ha/services/switch/turn_on",
+                                      json={"entity_id": "switch.office_valve", "lease_minutes": 30})
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.calls[-1], ("switch.turn_on", {"entity_id": "switch.office_valve"}))
+
+        await self.bridge.lease_tick(now=time.time() + 61 * 60)
+        self.assertEqual([c[0] for c in self.calls[-2:]], ["switch.turn_off", "climate.set_hvac_mode"])
+        self.assertEqual(self.calls[-1][1]["hvac_mode"], "heat")
+        self.assertEqual(self.bridge.leases.leases, {})
+
+    async def test_fixed_restore_and_release(self) -> None:
+        resp = await self.client.post("/ha/services/number/set_value?lease_minutes=9999",
+                                      json={"entity_id": "number.offset_s2", "value": -10})
+        self.assertEqual(resp.status, 200)
+        lease = self.bridge.leases.get("number.offset_s2")
+        self.assertEqual(lease["restore"]["data"]["value"], 0.0)   # lease_restore beats the -10 snapshot
+        self.assertEqual(lease["minutes"], 240)                    # capped
+        resp = await self.client.get("/ha/leases")
+        self.assertEqual(len((await resp.json())["leases"]), 1)
+        resp = await self.client.post("/ha/leases/release", json={"entity_id": "all"})
+        self.assertEqual((await resp.json())["restored"], ["number.offset_s2"])
+        self.assertEqual(self.calls[-1], ("number.set_value", {"entity_id": "number.offset_s2", "value": 0.0}))
+
+    async def test_refusals(self) -> None:
+        # mixed targets
+        resp = await self.client.post("/ha/services/switch/turn_on?lease_minutes=5",
+                                      json={"entity_id": ["switch.office_valve", "switch.garage"]})
+        self.assertEqual((await resp.json())["error"], "lease_mixed_targets")
+        # area targeting in a leased domain
+        resp = await self.client.post("/ha/services/climate/set_hvac_mode?lease_minutes=5",
+                                      json={"area_id": "office", "hvac_mode": "off"})
+        self.assertEqual((await resp.json())["error"], "lease_needs_entity_ids")
+        # nothing to restore to
+        resp = await self.client.post("/ha/services/switch/turn_on?lease_minutes=5",
+                                      json={"entity_id": "switch.dead_valve"})
+        self.assertEqual(resp.status, 409)
+        # lease on an entity that is not leased
+        resp = await self.client.post("/ha/services/persistent_notification/create?lease_minutes=5",
+                                      json={"message": "x"})
+        self.assertEqual((await resp.json())["error"], "not_leased")
+        self.assertEqual(self.calls, [])
+
+    async def test_hand_change_ends_lease_without_restore(self) -> None:
+        await self.client.post("/ha/services/switch/turn_on?lease_minutes=30", json={"entity_id": "switch.office_valve"})
+        self.bridge.own_user_id = "bridge-user"
+        change = {"entity_id": "switch.office_valve", "old_state": {"state": "on"},
+                  "new_state": {"state": "off", "context": {"user_id": "bridge-user"}}}
+        self.bridge.note_state_change(change)
+        self.assertIsNotNone(self.bridge.leases.get("switch.office_valve"))
+        change["new_state"]["context"]["user_id"] = "a-person"
+        self.bridge.note_state_change(change)
+        self.assertIsNone(self.bridge.leases.get("switch.office_valve"))
+        n = len(self.calls)
+        await self.bridge.lease_tick(now=time.time() + 3600)
+        self.assertEqual(len(self.calls), n)

@@ -16,6 +16,9 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
+import activity
+import leases
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -23,6 +26,10 @@ logging.basicConfig(
 logger = logging.getLogger("chairunner.bridge")
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
+LEASE_TICK_SECONDS = 20
+LEASE_PUBLISH_SECONDS = 300
+LEASE_SENSOR = "sensor.chairunner_leases"
+LEASE_NOTIFY_AFTER_FAILURES = 3
 TRANSIENT_STATES = frozenset({"unavailable", "unknown"})
 SAFE_ATTR_KEYS = (
     "friendly_name",
@@ -287,6 +294,7 @@ class HABridgeApp:
         ha_ws_url: str,
         options_path: str | Path,
         queue_path: str | Path,
+        leases_path: str | Path | None = None,
     ) -> None:
         self.supervisor_token = supervisor_token
         self.ha_api_url = ha_api_url.rstrip("/")
@@ -296,7 +304,12 @@ class HABridgeApp:
         self.ws_connected = False
         self._session: aiohttp.ClientSession | None = None
         self._ws_task: asyncio.Task[None] | None = None
+        self._lease_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self.leases = leases.LeaseStore(leases_path or Path(options_path).parent / "leases.json")
+        self._lease_lock = asyncio.Lock()
+        self.own_user_id: str | None = None
+        self._lease_published: tuple[float, str] = (0.0, "")
 
     def _auth_headers(self) -> dict[str, str]:
         return {
@@ -316,6 +329,8 @@ class HABridgeApp:
         app.router.add_post("/ha/services/{domain}/{service}", self.handle_service)
         app.router.add_get("/ha/forecast/{entity_id}", self.handle_forecast)
         app.router.add_post("/ha/events/{event_type}", self.handle_event)
+        app.router.add_get("/ha/leases", self.handle_leases)
+        app.router.add_post("/ha/leases/release", self.handle_lease_release)
         app.on_startup.append(self.on_startup)
         app.on_cleanup.append(self.on_cleanup)
         return app
@@ -325,15 +340,17 @@ class HABridgeApp:
         self._session = aiohttp.ClientSession(timeout=timeout)
         if self.ha_ws_url:
             self._ws_task = asyncio.create_task(self.ws_listener_loop())
+        self._lease_task = asyncio.create_task(self.lease_loop())
 
     async def on_cleanup(self, app: web.Application) -> None:
         self._stopping = True
-        if self._ws_task is not None:
-            self._ws_task.cancel()
-            try:
-                await self._ws_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._ws_task, self._lease_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         if self._session is not None:
             await self._session.close()
 
@@ -371,6 +388,8 @@ class HABridgeApp:
                 "allowed_entities": opts.get("allowed_entities", []),
                 "allowed_events": opts.get("allowed_events", []),
                 "watch_entities": opts.get("watch_entities", []),
+                "leased_entities": opts.get("leased_entities", []),
+                "active_leases": len(self.leases.leases),
             }
         )
 
@@ -481,6 +500,24 @@ class HABridgeApp:
             body = json.loads(raw.decode("utf-8")) if raw else {}
         except Exception:
             return web.json_response({"error": "invalid_json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "invalid_json", "message": "Service data must be an object."}, status=400)
+        raw_minutes = request.query.get("lease_minutes", body.pop("lease_minutes", None))
+        ids = _service_entity_ids(body) or []
+        if any(leases.is_leased(e, opts) for e in ids) or (
+            _service_entity_ids(body) is None and opts.get("leased_entities")
+            and domain in {p.split(".", 1)[0] for p in opts.get("leased_entities") or []}
+        ):
+            return await self._leased_service_call(domain, service, body, raw_minutes, opts)
+        if raw_minutes is not None:
+            return web.json_response(
+                {
+                    "error": "not_leased",
+                    "message": "lease_minutes was given, but none of the targets is in leased_entities.",
+                    "leased_entities": opts.get("leased_entities", []),
+                },
+                status=400,
+            )
         allowed, allowlist = is_service_allowed(domain, opts)
         if not allowed and is_entity_call_allowed(domain, body, opts):
             allowed = True
@@ -508,6 +545,207 @@ class HABridgeApp:
             )
 
         return await self._proxy_rest("POST", f"/services/{domain}/{service}", json_body=body)
+
+    async def _get_state(self, entity_id: str) -> dict[str, Any] | None:
+        assert self._session is not None
+        try:
+            async with self._session.get(f"{self.ha_api_url}/states/{entity_id}", headers=self._auth_headers()) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.json()
+        except (aiohttp.ClientError, ValueError):
+            return None
+
+    async def _call(self, domain: str, service: str, data: dict[str, Any]) -> tuple[bool, str]:
+        assert self._session is not None
+        try:
+            async with self._session.post(
+                f"{self.ha_api_url}/services/{domain}/{service}", headers=self._auth_headers(), json=data
+            ) as resp:
+                text = await resp.text()
+                return 200 <= resp.status < 300, f"HTTP {resp.status} {text[:200]}"
+        except aiohttp.ClientError as exc:
+            return False, str(exc)
+
+    async def _leased_service_call(
+        self, domain: str, service: str, body: dict[str, Any], raw_minutes: Any, opts: dict[str, Any]
+    ) -> web.Response:
+        """A write to leased entities: needs lease_minutes; the bridge records how to undo it and does so later."""
+        ids = _service_entity_ids(body)
+        if not ids:
+            return web.json_response(
+                {"error": "lease_needs_entity_ids", "message": "Leased entities must be named with entity_id (no areas, devices or all)."},
+                status=400,
+            )
+        not_leased = [e for e in ids if not leases.is_leased(e, opts)]
+        wrong_domain = [e for e in ids if e.split(".", 1)[0] != domain]
+        if not_leased or wrong_domain:
+            return web.json_response(
+                {
+                    "error": "lease_mixed_targets",
+                    "message": "A leased call may only target leased entities of the service's own domain; split the call.",
+                    "not_leased": not_leased,
+                    "wrong_domain": wrong_domain,
+                },
+                status=400,
+            )
+        minutes = leases.parse_minutes(raw_minutes, opts)
+        if minutes is None:
+            return web.json_response(
+                {
+                    "error": "lease_required",
+                    "message": (
+                        f"{', '.join(ids)} may only be changed with a lease: add --lease-minutes N "
+                        f"(1..{leases.max_minutes(opts)}). The bridge restores the entity when the lease ends."
+                    ),
+                },
+                status=400,
+            )
+        async with self._lease_lock:
+            new_restores: dict[str, tuple[dict[str, Any], str]] = {}
+            for entity_id in ids:
+                if self.leases.get(entity_id) is not None:
+                    continue
+                value = leases.fixed_restore_value(entity_id, opts)
+                if value is None:
+                    value = leases.snapshot_value(await self._get_state(entity_id))
+                call = leases.restore_call(entity_id, value)
+                if call is None:
+                    return web.json_response(
+                        {
+                            "error": "lease_no_restore",
+                            "message": (
+                                f"Cannot lease {entity_id}: its current state ({value!r}) cannot be restored. "
+                                "Set a fixed value in lease_restore or wait until the entity is available."
+                            ),
+                        },
+                        status=409,
+                    )
+                new_restores[entity_id] = (call, value or "")
+            resp = await self._proxy_rest("POST", f"/services/{domain}/{service}", json_body=body)
+            if not (200 <= resp.status < 300):
+                return resp
+            for entity_id in ids:
+                restore, value = new_restores.get(entity_id, (None, None))
+                lease = self.leases.put(
+                    entity_id, restore=restore or self.leases.get(entity_id)["restore"], minutes=minutes, restore_value=value
+                )
+                logger.info("Lease %s for %d min (%s.%s); restore %s", entity_id, minutes, domain, service, lease["restore"])
+            self.leases.save()
+        activity.record(
+            "bridge", "lease", f"{domain}.{service} on {', '.join(ids)} for {minutes} min",
+            body=body, restore={e: self.leases.get(e)["restore"] for e in ids},
+        )
+        await self._publish_leases(force=True)
+        return resp
+
+    async def _end_lease(self, entity_id: str, reason: str) -> bool:
+        """Restore one leased entity now. Returns True when the lease is gone."""
+        lease = self.leases.get(entity_id)
+        if lease is None:
+            return True
+        r = lease["restore"]
+        ok, detail = await self._call(r["domain"], r["service"], r["data"])
+        if ok:
+            self.leases.drop(entity_id)
+            logger.info("Lease %s ended (%s): restored with %s.%s", entity_id, reason, r["domain"], r["service"])
+            activity.record("bridge", "lease_end", f"{entity_id} restored ({reason})", restore=r)
+            return True
+        lease["failures"] = int(lease.get("failures", 0)) + 1
+        lease["last_error"] = detail
+        logger.warning("Lease %s restore failed (%s, attempt %d): %s", entity_id, reason, lease["failures"], detail)
+        if lease["failures"] == LEASE_NOTIFY_AFTER_FAILURES:
+            activity.record("bridge", "lease_error", f"{entity_id} could not be restored", error=detail, restore=r)
+            await self._call(
+                "persistent_notification", "create",
+                {
+                    "title": "ChaiRunner could not restore an entity",
+                    "message": f"{entity_id}: restoring with {r['domain']}.{r['service']} failed {lease['failures']}x ({detail}). Retrying.",
+                    "notification_id": f"chairunner_lease_{entity_id}",
+                },
+            )
+        return False
+
+    async def lease_tick(self, now: float | None = None) -> None:
+        async with self._lease_lock:
+            due = self.leases.due(now)
+            for entity_id in due:
+                await self._end_lease(entity_id, "expired")
+            if due:
+                self.leases.save()
+        await self._publish_leases(force=bool(due))
+
+    async def lease_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await self.lease_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # never let the loop die
+                logger.warning("Lease loop error: %s", exc)
+            await asyncio.sleep(LEASE_TICK_SECONDS)
+
+    async def _publish_leases(self, force: bool = False) -> None:
+        """Mirror the leases into HA (sensor.chairunner_leases) so an HA automation can restore if the bridge dies."""
+        if self._session is None:
+            return
+        items = self.leases.summary()
+        sig = json.dumps([(i["entity_id"], i["expires"]) for i in items])
+        last_ts, last_sig = self._lease_published
+        if not force and sig == last_sig and time.time() - last_ts < LEASE_PUBLISH_SECONDS:
+            return
+        body = {
+            "state": len(items),
+            "attributes": {
+                "friendly_name": "ChaiRunner leases",
+                "icon": "mdi:timer-lock-outline",
+                "heartbeat": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "leases": [{k: i[k] for k in ("entity_id", "expires", "restore")} for i in items],
+            },
+        }
+        try:
+            async with self._session.post(
+                f"{self.ha_api_url}/states/{LEASE_SENSOR}", headers=self._auth_headers(), json=body
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    self._lease_published = (time.time(), sig)
+        except aiohttp.ClientError:
+            pass
+
+    async def handle_leases(self, request: web.Request) -> web.Response:
+        return web.json_response({"leases": self.leases.summary()})
+
+    async def handle_lease_release(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        target = str((body or {}).get("entity_id") or "").strip()
+        if not target:
+            return web.json_response({"error": "entity_id_required", "message": "Give an entity_id or 'all'."}, status=400)
+        async with self._lease_lock:
+            ids = self.leases.all_ids() if target == "all" else [target]
+            unknown = [e for e in ids if self.leases.get(e) is None]
+            results = {e: await self._end_lease(e, "released") for e in ids if e not in unknown}
+            self.leases.save()
+        await self._publish_leases(force=True)
+        return web.json_response({"restored": [e for e, ok in results.items() if ok],
+                                  "failed": [e for e, ok in results.items() if not ok], "not_leased": unknown})
+
+    def note_state_change(self, data: dict[str, Any]) -> None:
+        """A person changing a leased entity takes it over: the lease ends without a restore."""
+        entity_id = data.get("entity_id")
+        if not entity_id or self.leases.get(entity_id) is None or not self.own_user_id:
+            return
+        old_state, new_state = data.get("old_state") or {}, data.get("new_state") or {}
+        if old_state.get("state") == new_state.get("state"):
+            return
+        user_id = (new_state.get("context") or {}).get("user_id")
+        if user_id and user_id != self.own_user_id:
+            self.leases.drop(entity_id)
+            self.leases.save()
+            logger.info("Lease %s ended: changed by hand (user %s), no restore.", entity_id, user_id)
+            activity.record("bridge", "lease_end", f"{entity_id} changed by hand, lease ended without restore")
 
     async def handle_event(self, request: web.Request) -> web.Response:
         event_type = request.match_info["event_type"]
@@ -585,6 +823,7 @@ class HABridgeApp:
                             "event_type": "chairunner_device_register",
                         }
                     )
+                    await ws.send_json({"id": 5, "type": "auth/current_user"})
                     self.ws_connected = True
                     backoff = 2
                     logger.info("Connected to Home Assistant WebSocket event stream.")
@@ -592,8 +831,13 @@ class HABridgeApp:
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
+                            if payload.get("type") == "result" and payload.get("id") == 5:
+                                self.own_user_id = ((payload.get("result") or {}).get("id")) or None
+                                continue
                             if payload.get("type") == "event":
                                 ev = payload.get("event") or {}
+                                if ev.get("event_type") == "state_changed":
+                                    self.note_state_change(ev.get("data") or {})
                                 emitted = self.event_processor.process_event(ev)
                                 if emitted is not None:
                                     logger.info(

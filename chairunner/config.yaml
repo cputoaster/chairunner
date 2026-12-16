@@ -1,5 +1,5 @@
 name: "ChaiRunner"
-version: "0.7.0"
+version: "0.7.1"
 slug: "chairunner"
 description: "Guarded Home Assistant REST/WebSocket to AI CLI bridge (Antigravity, Claude Code, OpenCode, or custom)"
 url: "https://github.com/cputoaster/chairunner"
@@ -26,6 +26,9 @@ options:
     - persistent_notification
   allowed_entities: []
   allowed_events: []
+  leased_entities: []
+  lease_max_minutes: 240
+  lease_restore: []
   event_coalesce_seconds: 30
   event_cooldown_minutes: 15
   watch_entities: []
@@ -52,6 +55,11 @@ schema:
   allowed_entities:
     - str
   allowed_events:
+    - str
+  leased_entities:
+    - str
+  lease_max_minutes: int(5,1440)
+  lease_restore:
     - str
   event_coalesce_seconds: int(5,300)
   event_cooldown_minutes: int(1,120)

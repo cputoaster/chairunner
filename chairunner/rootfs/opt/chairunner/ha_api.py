@@ -87,6 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     p_svc.add_argument("domain")
     p_svc.add_argument("service")
     p_svc.add_argument("--json", dest="payload", default="{}", help="JSON service data object")
+    p_svc.add_argument(
+        "--lease-minutes", type=float, dest="lease_minutes",
+        help="Required for entities in leased_entities: the bridge restores them after this many minutes",
+    )
+
+    sub.add_parser("leases", help="List active leases (what the bridge will restore, and when)")
+    p_rel = sub.add_parser("release", help="End a lease now and restore the entity (or 'all')")
+    p_rel.add_argument("entity_id")
 
     p_evt = sub.add_parser("fire-event", help="Fire a Home Assistant event (subject to restricted write)")
     p_evt.add_argument("event_type")
@@ -178,9 +186,16 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"Invalid --json payload: {exc}", file=sys.stderr)
             return 1
-        return _print_result(
-            *_request("POST", f"/ha/services/{args.domain}/{args.service}", payload)
-        )
+        path = f"/ha/services/{args.domain}/{args.service}"
+        if args.lease_minutes is not None:
+            path += f"?lease_minutes={args.lease_minutes:g}"
+        return _print_result(*_request("POST", path, payload))
+
+    if args.cmd == "leases":
+        return _print_result(*_request("GET", "/ha/leases"))
+
+    if args.cmd == "release":
+        return _print_result(*_request("POST", "/ha/leases/release", {"entity_id": args.entity_id}))
 
     if args.cmd == "fire-event":
         try:
