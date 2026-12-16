@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] - 2026-12-16
+
+### Added
+- **Fort Knox mobile app bridge & direct push:** Subscribes to `chairunner_chat_request` and `chairunner_device_register` events, runs interactive chat requests immediately in `runner.py` with short history in `/data/runner/chat_history.jsonl`, replies on `chairunner_chat_response` (allowed in restricted write mode alongside `chairunner_notify`), and adds `fortknox-notify` (`notify.py`) for direct outbound FCM HTTP v1 + local WebSocket notifications without HA automation dependencies.
+
 ## [0.6.6] - 2026-12-15
 
 ### Changed

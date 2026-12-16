@@ -1,0 +1,267 @@
+#!/opt/chairunner/venv/bin/python3
+"""fortknox-notify: Direct push notifications from ChaiRunner to Fort Knox Android.
+
+Dispatches both:
+  1. Local WebSocket broadcast (`chairunner_notify` event via HA bridge — zero latency on LAN/Nabu Casa)
+  2. Outbound Firebase Cloud Messaging (FCM HTTP v1 API via /data/workspace/fcm_service_account.json)
+
+Zero dependency on Home Assistant automations or the official HA Companion app.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+BRIDGE_URL = os.environ.get("CHAIRUNNER_BRIDGE_URL", "http://127.0.0.1:8765").rstrip("/")
+PUSH_DEVICES_PATH = Path(
+    os.environ.get("CHAIRUNNER_PUSH_DEVICES_PATH", "/data/workspace/push_devices.json")
+)
+FCM_SA_PATH = Path(
+    os.environ.get("CHAIRUNNER_FCM_SA_PATH", "/data/workspace/fcm_service_account.json")
+)
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def build_google_jwt(sa: dict[str, Any], now_ts: int | None = None) -> str:
+    """Sign a Google OAuth2 service-account JWT (RS256) for FCM scope."""
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    header = {"alg": "RS256", "typ": "JWT"}
+    if sa.get("private_key_id"):
+        header["kid"] = sa["private_key_id"]
+    claims = {
+        "iss": sa["client_email"],
+        "scope": "https://www.googleapis.com/auth/firebase.messaging",
+        "aud": "https://oauth2.googleapis.com/token",
+        "iat": now,
+        "exp": now + 3600,
+    }
+    signing_input = (
+        f"{_b64url(json.dumps(header, separators=(',', ':')).encode('utf-8'))}."
+        f"{_b64url(json.dumps(claims, separators=(',', ':')).encode('utf-8'))}"
+    )
+    key = serialization.load_pem_private_key(sa["private_key"].encode("utf-8"), password=None)
+    sig = key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signing_input}.{_b64url(sig)}"
+
+
+def fetch_fcm_access_token(sa: dict[str, Any]) -> str:
+    assertion = build_google_jwt(sa)
+    body = urllib.parse.urlencode(
+        {
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": assertion,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    return str(payload["access_token"])
+
+
+def load_push_devices(path: Path = PUSH_DEVICES_PATH) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("devices"), list):
+            return [d for d in data["devices"] if isinstance(d, dict) and d.get("fcm_token")]
+    except Exception:
+        pass
+    return []
+
+
+def save_push_devices(devices: list[dict[str, Any]], path: Path = PUSH_DEVICES_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"devices": devices}, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def build_fcm_payload(
+    *,
+    token: str,
+    notification_id: str,
+    title: str,
+    body: str,
+    room_id: str = "",
+    entity_id: str = "",
+    chat_prompt: str = "",
+    priority: str = "high",
+    ts: str = "",
+) -> dict[str, Any]:
+    return {
+        "message": {
+            "token": token,
+            "data": {
+                "notification_id": notification_id,
+                "title": title,
+                "body": body,
+                "room_id": room_id,
+                "entity_id": entity_id,
+                "chat_prompt": chat_prompt,
+                "priority": priority,
+                "ts": ts or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            },
+            "android": {
+                "priority": "HIGH" if priority == "high" else "NORMAL",
+            },
+        }
+    }
+
+
+def send_local_ws(payload: dict[str, Any], bridge_url: str = BRIDGE_URL) -> tuple[bool, str]:
+    req = urllib.request.Request(
+        f"{bridge_url}/events/chairunner_notify",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def send_fcm_all(
+    *,
+    notification_id: str,
+    title: str,
+    body: str,
+    room_id: str = "",
+    entity_id: str = "",
+    chat_prompt: str = "",
+    priority: str = "high",
+    ts: str = "",
+    sa_path: Path = FCM_SA_PATH,
+    devices_path: Path = PUSH_DEVICES_PATH,
+) -> dict[str, Any]:
+    if not sa_path.exists():
+        return {"skipped": "missing_fcm_service_account", "sent": 0}
+    devices = load_push_devices(devices_path)
+    if not devices:
+        return {"skipped": "no_registered_devices", "sent": 0}
+
+    sa = json.loads(sa_path.read_text(encoding="utf-8"))
+    project_id = sa["project_id"]
+    access_token = fetch_fcm_access_token(sa)
+    endpoint = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+
+    sent = 0
+    errors: list[str] = []
+    keep: list[dict[str, Any]] = []
+    for dev in devices:
+        tok = str(dev["fcm_token"])
+        msg_body = build_fcm_payload(
+            token=tok,
+            notification_id=notification_id,
+            title=title,
+            body=body,
+            room_id=room_id,
+            entity_id=entity_id,
+            chat_prompt=chat_prompt,
+            priority=priority,
+            ts=ts,
+        )
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(msg_body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    sent += 1
+                    keep.append(dev)
+        except urllib.error.HTTPError as exc:
+            err_raw = exc.read().decode("utf-8", "ignore")
+            if "UNREGISTERED" in err_raw or exc.code == 404:
+                errors.append(f"{dev.get('device_id', '?')}:pruned_unregistered")
+                continue
+            keep.append(dev)
+            errors.append(f"{dev.get('device_id', '?')}:HTTP_{exc.code}")
+        except Exception as exc:
+            keep.append(dev)
+            errors.append(f"{dev.get('device_id', '?')}:{exc}")
+
+    if len(keep) != len(devices):
+        save_push_devices(keep, devices_path)
+    return {"sent": sent, "devices": len(keep), "errors": errors}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fortknox-notify",
+        description="Send push notifications directly from ChaiRunner to Fort Knox Android (FCM + local WS).",
+    )
+    parser.add_argument("--title", required=True)
+    parser.add_argument("--body", required=True)
+    parser.add_argument("--room", default="", help="Optional room_id deep link (e.g. office)")
+    parser.add_argument("--entity", default="", help="Optional entity_id deep link")
+    parser.add_argument("--chat-prompt", default="", help="Optional prompt to open in FortKnox Chat")
+    parser.add_argument("--priority", choices=("normal", "high"), default="high")
+    parser.add_argument("--no-local", action="store_true")
+    parser.add_argument("--no-fcm", action="store_true")
+    args = parser.parse_args(argv)
+
+    notif_id = uuid.uuid4().hex
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    payload = {
+        "notification_id": notif_id,
+        "title": args.title,
+        "body": args.body,
+        "room_id": args.room,
+        "entity_id": args.entity,
+        "chat_prompt": args.chat_prompt,
+        "priority": args.priority,
+        "ts": ts,
+    }
+
+    result: dict[str, Any] = {"notification_id": notif_id}
+    if not args.no_local:
+        ok, detail = send_local_ws(payload)
+        result["local_ws"] = {"ok": ok, "detail": detail}
+    if not args.no_fcm:
+        result["fcm"] = send_fcm_all(
+            notification_id=notif_id,
+            title=args.title,
+            body=args.body,
+            room_id=args.room,
+            entity_id=args.entity,
+            chat_prompt=args.chat_prompt,
+            priority=args.priority,
+            ts=ts,
+        )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

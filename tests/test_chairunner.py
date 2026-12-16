@@ -1514,5 +1514,94 @@ class TestPanel(AioHTTPTestCase):
             self.assertEqual(msg.data, "echo:{}")
 
 
+import notify  # noqa: E402
+
+
+class TestFortKnoxBridgeAndNotify(unittest.TestCase):
+    def test_internal_events_allowed_in_restricted_write(self) -> None:
+        opts = {"mode": "restricted_write", "allowed_events": []}
+        self.assertTrue(ha_bridge.is_event_allowed("chairunner_chat_response", opts)[0])
+        self.assertTrue(ha_bridge.is_event_allowed("chairunner_notify", opts)[0])
+        self.assertFalse(ha_bridge.is_event_allowed("custom_random_event", opts)[0])
+
+    def test_device_register_upsert_and_chat_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            opts_path = tmp_path / "options.json"
+            queue_path = tmp_path / "queue.jsonl"
+            push_path = tmp_path / "push_devices.json"
+            opts_path.write_text("{}", encoding="utf-8")
+            store = ha_bridge.OptionsStore(opts_path)
+            proc = ha_bridge.EventProcessor(queue_path, store, push_devices_path=push_path)
+
+            res = proc.process_event(
+                {
+                    "event_type": "chairunner_device_register",
+                    "data": {"device_id": "phone-1", "fcm_token": "tok-abc", "name": "Pixel"},
+                }
+            )
+            self.assertIsNone(res)
+            res2 = proc.process_event(
+                {
+                    "event_type": "chairunner_device_register",
+                    "data": {"device_id": "phone-1", "fcm_token": "tok-xyz", "name": "Pixel"},
+                }
+            )
+            self.assertIsNone(res2)
+            saved = json.loads(push_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["devices"]), 1)
+            self.assertEqual(saved["devices"][0]["fcm_token"], "tok-xyz")
+
+            chat = proc.process_event(
+                {
+                    "event_type": "chairunner_chat_request",
+                    "data": {"request_id": "req-1", "text": "Check CO2"},
+                }
+            )
+            self.assertIsNotNone(chat)
+            self.assertEqual(chat["type"], "chairunner_chat_request")
+            self.assertTrue(chat["immediate"])
+
+    def test_notify_jwt_and_fcm_payload(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+        sa = {"client_email": "fcm@test.iam.gserviceaccount.com", "private_key": pem, "project_id": "test-proj"}
+        jwt_tok = notify.build_google_jwt(sa, now_ts=1700000000)
+        self.assertEqual(len(jwt_tok.split(".")), 3)
+
+        payload = notify.build_fcm_payload(
+            token="fcm-tok-1",
+            notification_id="nid-1",
+            title="Office CO2",
+            body="1420 ppm — open roof window?",
+            room_id="office",
+            entity_id="sensor.office_thermometer_carbon_dioxide",
+            priority="high",
+            ts="2026-12-16T18:00:00+00:00",
+        )
+        self.assertEqual(payload["message"]["token"], "fcm-tok-1")
+        self.assertEqual(payload["message"]["data"]["room_id"], "office")
+        self.assertEqual(payload["message"]["android"]["priority"], "HIGH")
+
+    def test_chat_prompt_and_kind(self) -> None:
+        self.assertEqual(runner.event_kind({"type": "chairunner_chat_request"}), "chairunner_chat_request")
+        tz = runner.get_tz("Europe/Zurich")
+        p = runner.build_chat_prompt(
+            {"text": "Why was heating on?", "room_context": "office"},
+            [{"user": "Hi", "reply": "Hello"}],
+            1700000000.0,
+            tz,
+        )
+        self.assertIn("Selected 3D room context: office", p)
+        self.assertIn("Why was heating on?", p)
+
+
 if __name__ == "__main__":
     unittest.main()

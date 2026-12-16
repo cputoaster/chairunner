@@ -19,6 +19,7 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - `ha-api stats <id1,id2> [--hours 24] [--period hour]` — long-term statistics (`5minute`, `hour`, `day`, `week`, `month`)
 - `ha-api template '<jinja>'` — render a Home Assistant Jinja2 template
 - `ha-api notify --title "..." --message "..."` — create a Home Assistant persistent notification
+- `fortknox-notify --title "..." --body "..." [--room <room_id>] [--entity <entity_id>]` — push directly to Fort Knox Android (FCM + local WebSocket, zero HA notification dependency)
 - `ha-api call-service <domain> <service> --json '{...}'` — guarded service call
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 

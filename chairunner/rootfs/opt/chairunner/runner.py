@@ -65,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "events": {
         # Seconds an event waits before it wakes the AI; everything pending then rides along in the same run.
         "batch_seconds": {
+            "chairunner_chat_request": 0,
             "chairunner_trigger": 0,
             "critical": 30,
             "warning": 600,
@@ -569,8 +570,8 @@ def event_kind(event: dict[str, Any]) -> str:
     if etype == "watchdog_anomaly":
         sev = str((event.get("data") or {}).get("severity", "warning")).lower()
         return sev if sev in ("critical", "warning", "info") else "warning"
-    if etype == "chairunner_trigger":
-        return "chairunner_trigger"
+    if etype in ("chairunner_trigger", "chairunner_chat_request"):
+        return etype
     return "state_changed"
 
 
@@ -1059,6 +1060,90 @@ def due_followups(state: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
     return due
 
 
+CHAT_HISTORY_NAME = "chat_history.jsonl"
+MAX_CHAT_EVENT_CHARS = 18000
+
+
+def _load_recent_chat_turns(limit: int = 6) -> list[dict[str, Any]]:
+    path = STATE_DIR / CHAT_HISTORY_NAME
+    if not path.exists():
+        return []
+    turns: list[dict[str, Any]] = []
+    for raw in path.read_text(encoding="utf-8").splitlines()[-limit:]:
+        try:
+            item = json.loads(raw)
+            if isinstance(item, dict):
+                turns.append(item)
+        except Exception:
+            continue
+    return turns
+
+
+def _append_chat_turn(turn: dict[str, Any]) -> None:
+    path = STATE_DIR / CHAT_HISTORY_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(turn, ensure_ascii=False) + "\n")
+
+
+def build_chat_prompt(data: dict[str, Any], recent_turns: list[dict[str, Any]], now_ts: float, tz) -> str:
+    lines = [
+        f"Direct Fort Knox mobile chat request at {_local_str(now_ts, tz)}.",
+        "Answer the homeowner concisely and accurately. Inspect live HA states/history via `ha-api` and workspace knowledge in `/data/workspace/` (`HOME.md`, `decision_log.jsonl`, `memory/`) when relevant.",
+    ]
+    if data.get("room_context"):
+        lines.append(f"Selected 3D room context: {data['room_context']}")
+    if data.get("entity_context"):
+        lines.append(f"Selected entity context: {data['entity_context']}")
+    if recent_turns:
+        lines.append("\nRecent Fort Knox chat history:")
+        for t in recent_turns:
+            lines.append(f"User: {str(t.get('user') or '')[:400]}")
+            lines.append(f"FortKnox: {str(t.get('reply') or '')[:600]}")
+    lines.append(f"\nHomeowner message:\n{str(data.get('text') or '').strip()}")
+    lines.append("\n" + ONE_SHOT_RULES)
+    return "\n".join(lines)
+
+
+def post_chat_response(
+    request_id: str,
+    reply: str,
+    status: str = "ok",
+    conversation_id: str = "default",
+    bridge_url: str = BRIDGE_URL,
+) -> bool:
+    """Publish chairunner_chat_response event(s) back to Fort Knox over the HA bridge."""
+    text = str(reply or "")
+    chunks = [text[i : i + MAX_CHAT_EVENT_CHARS] for i in range(0, max(1, len(text)), MAX_CHAT_EVENT_CHARS)]
+    total = len(chunks)
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ok_all = True
+    for idx, part in enumerate(chunks):
+        payload = {
+            "request_id": request_id,
+            "conversation_id": conversation_id,
+            "reply": part,
+            "chunk_index": idx,
+            "chunk_total": total,
+            "status": status,
+            "ts": ts,
+        }
+        req = urllib.request.Request(
+            f"{bridge_url.rstrip('/')}/events/chairunner_chat_response",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if not (200 <= resp.status < 300):
+                    ok_all = False
+        except Exception as exc:
+            log(f"chat response post failed (chunk {idx + 1}/{total}): {exc}")
+            ok_all = False
+    return ok_all
+
+
 # ---------------------------------------------------------------- main loop
 
 
@@ -1216,6 +1301,40 @@ class Runner:
                 log(f"dropping event after {MAX_ATTEMPTS} failed runs: {json.dumps(p['event'])[:200]}")
         self.state["pending"] = keep
 
+    def run_chat_request(self, item: dict[str, Any], cfg: dict[str, Any], opts: dict[str, Any], now_ts: float, tz) -> None:
+        ev = item["event"]
+        data = ev.get("data") or {}
+        req_id = str(data.get("request_id") or uuid.uuid4().hex)
+        conv_id = str(data.get("conversation_id") or "default")
+        user_text = str(data.get("text") or "").strip()
+        recent = _load_recent_chat_turns(6)
+        prompt = build_chat_prompt(data, recent, now_ts, tz)
+        model = resolve_model(str(data.get("model") or "plan"), str(opts.get("agent_profile") or "antigravity"), opts)
+        timeout_s = int(float(cfg.get("job_timeout_minutes", 15)) * 60)
+
+        if self.dry_run:
+            reply = f"[dry-run] Echo: {user_text}"
+            ok = True
+        else:
+            ok, env = run_agent(
+                str(opts.get("agent_profile") or "antigravity"),
+                prompt,
+                model,
+                timeout_s,
+                f"chat {req_id[:8]}",
+                context={"kind": "chat", "events": [{"type": "chairunner_chat_request", "request_id": req_id}]},
+            )
+            reply = str(env.get("result") or env.get("response") or "").strip()
+            if not ok and not reply:
+                reply = "ChaiRunner encountered an error processing your request. Check the ChaiRunner Activity log."
+
+        status = "ok" if ok else "error"
+        post_chat_response(req_id, reply, status=status, conversation_id=conv_id)
+        if ok:
+            _append_chat_turn({"ts": now_ts, "request_id": req_id, "user": user_text, "reply": reply})
+        pending = self.state.get("pending") or []
+        self.state["pending"] = [p for p in pending if p is not item]
+
     # --- loop
     def step(self, now_ts: float | None = None) -> None:
         now_ts = time.time() if now_ts is None else now_ts
@@ -1240,9 +1359,13 @@ class Runner:
         self.save()
 
         pending = self.state.get("pending") or []
-        critical_due = any(p["kind"] in ("critical", "chairunner_trigger") and p["due"] <= now_ts for p in pending)
+        chat_due = [p for p in pending if p["kind"] == "chairunner_chat_request" and p["due"] <= now_ts]
+        other_pending = [p for p in pending if p["kind"] != "chairunner_chat_request"]
+        critical_due = any(p["kind"] in ("critical", "chairunner_trigger") and p["due"] <= now_ts for p in other_pending)
         ready_jobs = [q for q in self.queue if q["not_before"] <= now_ts]
-        if critical_due or (pending and not ready_jobs and min(p["due"] for p in pending) <= now_ts):
+        if chat_due:
+            self.run_chat_request(chat_due[0], cfg, opts, now_ts, tz)
+        elif critical_due or (other_pending and not ready_jobs and min(p["due"] for p in other_pending) <= now_ts):
             self.run_events(cfg, opts, now_ts, tz)
         elif ready_jobs:
             item = ready_jobs[0]

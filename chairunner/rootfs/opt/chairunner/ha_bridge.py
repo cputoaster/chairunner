@@ -134,10 +134,15 @@ def is_entity_call_allowed(domain: str, body: Any, options: dict[str, Any]) -> b
     return all(e in allowed and e.split(".", 1)[0] == domain for e in ids)
 
 
+INTERNAL_BRIDGE_EVENTS = frozenset({"chairunner_chat_response", "chairunner_notify"})
+
+
 def is_event_allowed(
     event_type: str, options: dict[str, Any]
 ) -> tuple[bool, list[str]]:
-    """Restricted write: only allowlisted events pass ha-api fire-event."""
+    """Restricted write: only allowlisted events (or internal Fort Knox reply/notify events) pass."""
+    if event_type in INTERNAL_BRIDGE_EVENTS:
+        return True, []
     mode = normalize_mode(options.get("mode"))
     allowed_raw = options.get("allowed_events") or []
     allowed = [str(e).strip() for e in allowed_raw if str(e).strip()]
@@ -149,10 +154,48 @@ def is_event_allowed(
 class EventProcessor:
     """Filters HA WebSocket events, applies per-entity cooldowns, and appends JSONL."""
 
-    def __init__(self, queue_path: str | Path, options_store: OptionsStore) -> None:
+    def __init__(
+        self,
+        queue_path: str | Path,
+        options_store: OptionsStore,
+        *,
+        push_devices_path: str | Path | None = None,
+    ) -> None:
         self.queue_path = Path(queue_path)
         self.options_store = options_store
+        self.push_devices_path = Path(
+            push_devices_path
+            or os.environ.get("CHAIRUNNER_PUSH_DEVICES_PATH", "/data/workspace/push_devices.json")
+        )
         self.last_emitted: dict[str, float] = {}
+
+    def _upsert_push_device(self, data: dict[str, Any], ts: str) -> None:
+        device_id = str(data.get("device_id") or "").strip()
+        fcm_token = str(data.get("fcm_token") or "").strip()
+        if not device_id or not fcm_token:
+            return
+        devices: list[dict[str, Any]] = []
+        if self.push_devices_path.exists():
+            try:
+                raw = json.loads(self.push_devices_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("devices"), list):
+                    devices = [d for d in raw["devices"] if isinstance(d, dict) and d.get("device_id") != device_id]
+            except Exception:
+                devices = []
+        devices.append(
+            {
+                "device_id": device_id,
+                "fcm_token": fcm_token,
+                "name": str(data.get("name") or "Fort Knox Android").strip(),
+                "platform": str(data.get("platform") or "android").strip(),
+                "updated_at": ts,
+            }
+        )
+        self.push_devices_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.push_devices_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"devices": devices}, indent=2), encoding="utf-8")
+        tmp.replace(self.push_devices_path)
+        logger.info("Registered Fort Knox push device %s", device_id)
 
     def process_event(
         self, event: dict[str, Any], now_mono: float | None = None
@@ -163,10 +206,14 @@ class EventProcessor:
         data = event.get("data") or {}
         ts = datetime.now(timezone.utc).isoformat()
 
-        if event_type == "chairunner_trigger":
+        if event_type == "chairunner_device_register":
+            self._upsert_push_device(data, ts)
+            return None
+
+        if event_type in ("chairunner_trigger", "chairunner_chat_request"):
             payload: dict[str, Any] = {
                 "ts": ts,
-                "type": "chairunner_trigger",
+                "type": event_type,
                 "immediate": True,
                 "data": data,
             }
@@ -522,6 +569,20 @@ class HABridgeApp:
                             "id": 2,
                             "type": "subscribe_events",
                             "event_type": "chairunner_trigger",
+                        }
+                    )
+                    await ws.send_json(
+                        {
+                            "id": 3,
+                            "type": "subscribe_events",
+                            "event_type": "chairunner_chat_request",
+                        }
+                    )
+                    await ws.send_json(
+                        {
+                            "id": 4,
+                            "type": "subscribe_events",
+                            "event_type": "chairunner_device_register",
                         }
                     )
                     self.ws_connected = True

@@ -35,7 +35,7 @@ RUN arch="$(uname -m)" \
 
 RUN python3 -m venv /opt/chairunner/venv \
     && /opt/chairunner/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/chairunner/venv/bin/pip install --no-cache-dir aiohttp tzdata
+    && /opt/chairunner/venv/bin/pip install --no-cache-dir aiohttp tzdata cryptography
 
 COPY rootfs/ /
 
@@ -48,7 +48,9 @@ RUN chmod +x \
     /opt/chairunner/watchdog.py \
     /opt/chairunner/runner.py \
     /opt/chairunner/panel.py \
+    /opt/chairunner/notify.py \
     && ln -sfn /opt/chairunner/ha_api.py /usr/local/bin/ha-api \
+    && ln -sfn /opt/chairunner/notify.py /usr/local/bin/fortknox-notify \
     && ln -sfn /opt/chairunner/wait_for_ha_event.py /usr/local/bin/ha-wait-event \
     && printf '#!/bin/sh\nexec /opt/chairunner/runner.py add-followup "$@"\n' > /usr/local/bin/ha-followup \
     && chmod +x /usr/local/bin/ha-followup
