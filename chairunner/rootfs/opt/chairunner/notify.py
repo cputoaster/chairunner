@@ -134,7 +134,7 @@ def build_fcm_payload(
 
 def send_local_ws(payload: dict[str, Any], bridge_url: str = BRIDGE_URL) -> tuple[bool, str]:
     req = urllib.request.Request(
-        f"{bridge_url}/events/chairunner_notify",
+        f"{bridge_url.rstrip('/')}/ha/events/chairunner_notify",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",

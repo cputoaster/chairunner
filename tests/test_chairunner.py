@@ -1590,6 +1590,37 @@ class TestFortKnoxBridgeAndNotify(unittest.TestCase):
         self.assertEqual(payload["message"]["data"]["room_id"], "office")
         self.assertEqual(payload["message"]["android"]["priority"], "HIGH")
 
+    def test_bridge_event_urls_use_ha_prefix(self) -> None:
+        captured_urls: list[str] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def _fake_urlopen(req, timeout=10):
+            captured_urls.append(req.full_url)
+            return _FakeResp()
+
+        with unittest.mock.patch.object(notify.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            ok, detail = notify.send_local_ws({"title": "t", "body": "b"}, bridge_url="http://127.0.0.1:8765")
+            self.assertTrue(ok, detail)
+
+        with unittest.mock.patch.object(runner.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            self.assertTrue(runner.post_chat_response("r1", "hello", bridge_url="http://127.0.0.1:8765"))
+
+        self.assertEqual(
+            captured_urls,
+            [
+                "http://127.0.0.1:8765/ha/events/chairunner_notify",
+                "http://127.0.0.1:8765/ha/events/chairunner_chat_response",
+            ],
+        )
+
     def test_chat_prompt_and_kind(self) -> None:
         self.assertEqual(runner.event_kind({"type": "chairunner_chat_request"}), "chairunner_chat_request")
         tz = runner.get_tz("Europe/Zurich")

@@ -4,6 +4,11 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.2] - 2026-12-17
+
+### Fixed
+- **Fort Knox event bridge routes:** `fortknox-notify` (`notify.py`) and `post_chat_response` (`runner.py`) now post to `/ha/events/chairunner_notify` and `/ha/events/chairunner_chat_response` matching `ha_bridge.py`, and workspace seed instructions explicitly direct alerts to `fortknox-notify`.
+
 ## [0.7.1] - 2026-12-16
 
 ### Added

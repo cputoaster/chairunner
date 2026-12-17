@@ -22,8 +22,8 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 - `ha-api history <entity_id> [--hours 24]` — recorder history
 - `ha-api stats <id1,id2> [--hours 24] [--period hour]` — long-term statistics (`5minute`, `hour`, `day`, `week`, `month`)
 - `ha-api template '<jinja>'` — render a Home Assistant Jinja2 template
-- `ha-api notify --title "..." --message "..."` — create a Home Assistant persistent notification
-- `fortknox-notify --title "..." --body "..." [--room <room_id>] [--entity <entity_id>]` — push directly to Fort Knox Android (FCM + local WebSocket, zero HA notification dependency)
+- `ha-api notify --title "..." --message "..."` — create a Home Assistant web UI persistent notification (does **not** push to phones)
+- `fortknox-notify --title "..." --body "..." [--room <room_id>] [--entity <entity_id>] [--priority high|normal]` — send a real phone push directly to Fort Knox Android (FCM + local WebSocket)
 - `ha-api call-service <domain> <service> --json '{...}' [--lease-minutes N]` — guarded service call
 - `ha-api leases` / `ha-api release <entity_id|all>` — active leases / restore one now
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
@@ -44,8 +44,8 @@ You are running inside **ChaiRunner**, a Home Assistant OS add-on bridging Home 
 
 Events come as JSON (`{"events": [...]}` from `ha-wait-event`, or in the runner's prompt):
 - Inspect relevant states/history via `ha-api`, append your analysis or recommendation to
-  `/data/workspace/decision_log.jsonl`, and notify (via `ha-api notify` or an allowed `notify` service) only if
-  something is actionable.
+  `/data/workspace/decision_log.jsonl`, and push to the user's phone with
+  `fortknox-notify --title "..." --body "..."` only if something is actionable (also optionally mirror critical alerts to HA UI via `ha-api notify`).
 - If an event has `type == "watchdog_anomaly"`, verify the finding against current HA states/history before alerting
   the user so false positives are filtered out. Do not repeat a notification for the same thing unless it got worse.
 - In `session` mode, immediately re-arm `ha-wait-event` in the background.

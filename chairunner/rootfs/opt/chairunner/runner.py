@@ -1129,7 +1129,7 @@ def post_chat_response(
             "ts": ts,
         }
         req = urllib.request.Request(
-            f"{bridge_url.rstrip('/')}/events/chairunner_chat_response",
+            f"{bridge_url.rstrip('/')}/ha/events/chairunner_chat_response",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
