@@ -17,6 +17,7 @@ import aiohttp
 from aiohttp import web
 
 import activity
+import chatlog
 import leases
 
 logging.basicConfig(
@@ -224,6 +225,9 @@ class EventProcessor:
                 "immediate": True,
                 "data": data,
             }
+            user_id = (event.get("context") or {}).get("user_id")
+            if user_id:
+                payload["user_id"] = user_id
             self._append(payload)
             return payload
 
@@ -309,6 +313,7 @@ class HABridgeApp:
         self.leases = leases.LeaseStore(leases_path or Path(options_path).parent / "leases.json")
         self._lease_lock = asyncio.Lock()
         self.own_user_id: str | None = None
+        self._chat_tasks: set[asyncio.Task[None]] = set()
         self._lease_published: tuple[float, str] = (0.0, "")
 
     def _auth_headers(self) -> dict[str, str]:
@@ -777,6 +782,27 @@ class HABridgeApp:
             return web.json_response({"error": "invalid_json"}, status=400)
         return await self._proxy_rest("POST", f"/events/{event_type}", json_body=body)
 
+    async def send_chat_history(self, event: dict[str, Any]) -> None:
+        """Answer an app's sync request with that Home Assistant user's log (no AI involved)."""
+        data = event.get("data") or {}
+        user_id = (event.get("context") or {}).get("user_id")
+        request_id = str(data.get("request_id") or "")
+        if not user_id or not request_id:
+            return
+        try:
+            after = float(data.get("after") or 0.0)
+        except (TypeError, ValueError):
+            after = 0.0
+        try:
+            page = await asyncio.to_thread(chatlog.page_after, user_id, after)
+            resp = await self._proxy_rest(
+                "POST", "/events/chairunner_chat_history", json_body={"request_id": request_id, **page}
+            )
+            if resp.status >= 300:
+                logger.warning("Chat history reply failed: HTTP %s", resp.status)
+        except Exception as exc:
+            logger.warning("Chat history request failed: %s", exc)
+
     async def ws_listener_loop(self) -> None:
         assert self._session is not None
         backoff = 2
@@ -824,6 +850,13 @@ class HABridgeApp:
                         }
                     )
                     await ws.send_json({"id": 5, "type": "auth/current_user"})
+                    await ws.send_json(
+                        {
+                            "id": 6,
+                            "type": "subscribe_events",
+                            "event_type": "chairunner_chat_history_request",
+                        }
+                    )
                     self.ws_connected = True
                     backoff = 2
                     logger.info("Connected to Home Assistant WebSocket event stream.")
@@ -838,6 +871,11 @@ class HABridgeApp:
                                 ev = payload.get("event") or {}
                                 if ev.get("event_type") == "state_changed":
                                     self.note_state_change(ev.get("data") or {})
+                                if ev.get("event_type") == "chairunner_chat_history_request":
+                                    task = asyncio.create_task(self.send_chat_history(ev))
+                                    self._chat_tasks.add(task)
+                                    task.add_done_callback(self._chat_tasks.discard)
+                                    continue
                                 emitted = self.event_processor.process_event(ev)
                                 if emitted is not None:
                                     logger.info(

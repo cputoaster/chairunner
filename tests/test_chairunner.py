@@ -1499,6 +1499,10 @@ class TestPanel(AioHTTPTestCase):
         resp = await self.client.get("/api/run/20261214-101525_job_weather_check.json")
         self.assertEqual((await resp.json())["prompt"], "p")
         self.assertEqual((await self.client.get("/api/run/..%2Fstate.json")).status, 400)
+        with unittest.mock.patch.object(chatlog, "LOG_DIR", Path(self.saved[2]).parent / "no-such-dir"):
+            resp = await self.client.get("/api/chat", headers={"X-Remote-User-Id": "alice"})
+            self.assertEqual(await resp.json(), {"items": [], "oldest": None, "more": False})
+        self.assertEqual((await self.client.get("/api/chat?before=x")).status, 400)
         self.assertEqual((await self.client.get("/api/run/20261214-101525_missing.json")).status, 404)
         resp = await self.client.get("/terminal/token?x=1")
         self.assertEqual(await resp.text(), "ttyd page /terminal/token?x=1")
@@ -1632,6 +1636,112 @@ class TestFortKnoxBridgeAndNotify(unittest.TestCase):
         )
         self.assertIn("Selected 3D room context: office", p)
         self.assertIn("Why was heating on?", p)
+        self.assertNotIn("replying to", p)
+        p = runner.build_chat_prompt(
+            {"text": "Why?", "quote_text": "Loop stuck " + "x" * 5000, "quote_source": "notification you sent"},
+            [], 1700000000.0, tz,
+        )
+        self.assertIn("replying to this notification you sent", p)
+        self.assertIn("Loop stuck", p)
+        self.assertLess(len(p), 1500 + 6000)
+        self.assertNotIn("x" * 1501, p)
+
+    def test_chat_request_carries_the_ha_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            opts = Path(tmp) / "options.json"
+            opts.write_text("{}", encoding="utf-8")
+            proc = ha_bridge.EventProcessor(Path(tmp) / "q.jsonl", ha_bridge.OptionsStore(opts))
+            got = proc.process_event({
+                "event_type": "chairunner_chat_request",
+                "context": {"user_id": "alice"},
+                "data": {"request_id": "r", "text": "hi", "user_id": "mallory"},
+            })
+            self.assertEqual(got["user_id"], "alice")
+
+
+import chatlog  # noqa: E402
+
+
+class TestChatLog(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def add(self, rid: str, user_id: str, ts: float, reply: str = "ok", status: str = "ok") -> None:
+        chatlog.add_exchange(request_id=rid, user_id=user_id, user=f"q {rid}", reply=reply, status=status,
+                             ts=ts, log_dir=self.dir)
+
+    def test_users_see_only_their_own_exchanges(self) -> None:
+        # an entry from before users were recorded stays visible
+        (self.dir / chatlog.HISTORY_NAME).write_text(
+            '{"ts": 1, "request_id": "old", "user": "q", "reply": "a"}\nnot json\n', encoding="utf-8")
+        self.add("a1", "alice", 2)
+        self.add("b1", "bob", 3)
+        ids = [m["id"] for m in chatlog.page_after("alice", log_dir=self.dir)["items"]]
+        self.assertEqual(ids, ["old", "resp_old", "a1", "resp_a1"])
+        self.assertEqual([m["id"] for m in chatlog.page_before(None, log_dir=self.dir)["items"]], ["old", "resp_old"])
+        self.assertEqual([t["request_id"] for t in chatlog.recent_exchanges("bob", log_dir=self.dir)], ["old", "b1"])
+
+    def test_sync_pages_reach_the_end_without_gaps(self) -> None:
+        for n in range(1, 41):
+            self.add(f"r{n}", "alice", float(n), reply="y" * 900)
+        self.add("huge", "alice", 41.0, reply="z" * 50000)
+        self.add("last", "alice", 42.0)
+        seen, after, pages = [], 0.0, 0
+        while True:
+            page = chatlog.page_after("alice", after, log_dir=self.dir)
+            seen += [m["id"] for m in page["items"] if m["from_user"]]
+            after, pages = page["cursor"], pages + 1
+            if not page["more"]:
+                break
+        self.assertEqual(seen, [f"r{n}" for n in range(1, 41)] + ["huge", "last"])
+        self.assertGreater(pages, 2)
+        self.assertEqual(chatlog.page_after("alice", after, log_dir=self.dir)["items"], [])
+
+    def test_scrolling_back_and_notifications(self) -> None:
+        for n in range(1, 6):
+            self.add(f"r{n}", "alice", float(n))
+        chatlog.add_notification(notification_id="n1", title="Door", body="Unlocked", iso="2026-01-01T00:00:00+00:00",
+                                 log_dir=self.dir)
+        page = chatlog.page_before("alice", limit=2, log_dir=self.dir)
+        self.assertEqual([m["id"] for m in page["items"]], ["r5", "resp_r5", "notif_n1"])
+        self.assertEqual(page["items"][-1]["notification_title"], "Door")
+        self.assertTrue(page["more"])
+        page = chatlog.page_before("alice", before=page["oldest"], limit=10, log_dir=self.dir)
+        self.assertEqual([m["id"] for m in page["items"] if m["from_user"]], ["r1", "r2", "r3", "r4"])
+        self.assertFalse(page["more"])
+
+    def test_failed_exchanges_are_logged_but_not_given_to_the_ai(self) -> None:
+        self.add("good", "alice", 1)
+        self.add("bad", "alice", 2, status="error")
+        self.assertEqual([t["request_id"] for t in chatlog.recent_exchanges("alice", log_dir=self.dir)], ["good"])
+        self.assertEqual(chatlog.page_after("alice", log_dir=self.dir)["items"][-1]["status"], "error")
+
+
+class TestChatHistoryReply(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_uses_the_context_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            opts = Path(tmp) / "options.json"
+            opts.write_text("{}", encoding="utf-8")
+            app = ha_bridge.HABridgeApp(supervisor_token="t", ha_api_url="http://x", ha_ws_url="ws://x",
+                                        options_path=opts, queue_path=Path(tmp) / "q.jsonl")
+            chatlog.add_exchange(request_id="a", user_id="alice", user="q", reply="r", ts=5.0, log_dir=Path(tmp))
+            chatlog.add_exchange(request_id="b", user_id="bob", user="q", reply="r", ts=6.0, log_dir=Path(tmp))
+            sent: list[tuple[str, dict]] = []
+
+            async def fake(method, path, json_body=None, params=None):
+                sent.append((path, json_body))
+                return web.json_response({})
+
+            with unittest.mock.patch.object(app, "_proxy_rest", side_effect=fake), \
+                    unittest.mock.patch.object(chatlog, "LOG_DIR", Path(tmp)):
+                await app.send_chat_history({"context": {"user_id": "alice"}, "data": {"request_id": "h1"}})
+                await app.send_chat_history({"context": {}, "data": {"request_id": "h2"}})  # no user: no answer
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], "/events/chairunner_chat_history")
+            self.assertEqual(sent[0][1]["request_id"], "h1")
+            self.assertEqual([m["id"] for m in sent[0][1]["items"]], ["a", "resp_a"])
 
 
 if __name__ == "__main__":

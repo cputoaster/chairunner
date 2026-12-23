@@ -4,6 +4,22 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] - 2026-12-24
+
+### Added
+- **Central Fort Knox chat log per Home Assistant user:** every exchange (including failed ones) and every phone
+  notification is kept in `/data/runner/chat_history.jsonl` and `chat_notifications.jsonl`. The user comes from the
+  event's Home Assistant context. Apps fetch what is new with a `chairunner_chat_history_request` event
+  (`request_id`, `after`) and get pages back as `chairunner_chat_history`, without using the AI, so all devices of a
+  user show the same chat and a reply that arrives while the app is closed is not lost.
+- **Chat tab** in the sidebar panel: the signed-in user's log, with search and scroll-back (read-only).
+- **Quoting:** a chat request can carry `quote_text`, `quote_source` and `quote_ts`; only that message is added to the
+  prompt (up to 1500 characters).
+
+### Changed
+- The AI still gets only the last 6 exchanges, now only those of the user who is asking, plus a pointer to the full log
+  that it searches when the user refers to something older.
+
 ## [0.7.2] - 2026-12-17
 
 ### Fixed

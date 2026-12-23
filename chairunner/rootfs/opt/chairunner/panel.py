@@ -1,8 +1,9 @@
 #!/opt/chairunner/venv/bin/python3
-"""ChaiRunner sidebar panel (Home Assistant Ingress): Activity view + the ttyd terminal behind one port.
+"""ChaiRunner sidebar panel (Home Assistant Ingress): Activity and Chat views + the ttyd terminal behind one port.
 
-  /                 panel page (Activity and Terminal tabs)
+  /                 panel page (Activity, Chat and Terminal tabs)
   /api/activity     activity entries, newest first (?limit=, ?before=epoch)
+  /api/chat         the signed-in user's Fort Knox chat log (?limit=, ?before=epoch)
   /api/run/<file>   one saved run record (prompt, transcript, result) from /data/runner/runs
   /terminal/...     reverse proxy to ttyd (HTTP + WebSocket) on 127.0.0.1:TTYD_PORT
 
@@ -22,6 +23,7 @@ import aiohttp
 from aiohttp import web
 
 import activity
+import chatlog
 
 PANEL_PORT = int(os.environ.get("CHAIRUNNER_PANEL_PORT", "7681"))
 TTYD_PORT = int(os.environ.get("CHAIRUNNER_TTYD_PORT", "7682"))
@@ -46,6 +48,18 @@ async def api_activity(request: web.Request) -> web.Response:
     except ValueError:
         return web.json_response({"error": "bad_query"}, status=400)
     return web.json_response(activity.read(limit=limit, before=before), dumps=lambda o: json.dumps(o, default=str))
+
+
+async def api_chat(request: web.Request) -> web.Response:
+    try:
+        limit = max(1, min(500, int(request.query.get("limit", "100"))))
+        before = float(request.query["before"]) if request.query.get("before") else None
+    except ValueError:
+        return web.json_response({"error": "bad_query"}, status=400)
+    # Set by the Supervisor for Ingress requests (a client can't override it there)
+    user_id = request.headers.get("X-Remote-User-Id")
+    page = await asyncio.to_thread(chatlog.page_before, user_id, before, limit)
+    return web.json_response(page)
 
 
 async def api_run(request: web.Request) -> web.Response:
@@ -121,6 +135,7 @@ def build_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/api/activity", api_activity)
+    app.router.add_get("/api/chat", api_chat)
     app.router.add_get("/api/run/{name}", api_run)
     app.router.add_get("/terminal", terminal_redirect)
     app.router.add_route("*", "/terminal/{tail:.*}", terminal_proxy)

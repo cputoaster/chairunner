@@ -27,6 +27,8 @@ from typing import Any
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
+import chatlog
+
 BRIDGE_URL = os.environ.get("CHAIRUNNER_BRIDGE_URL", "http://127.0.0.1:8765").rstrip("/")
 PUSH_DEVICES_PATH = Path(
     os.environ.get("CHAIRUNNER_PUSH_DEVICES_PATH", "/data/workspace/push_devices.json")
@@ -245,6 +247,10 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     result: dict[str, Any] = {"notification_id": notif_id}
+    try:
+        chatlog.add_notification(notification_id=notif_id, title=args.title, body=args.body, iso=ts, room_id=args.room)
+    except OSError as exc:
+        result["log_error"] = str(exc)
     if not args.no_local:
         ok, detail = send_local_ws(payload)
         result["local_ws"] = {"ok": ok, "detail": detail}

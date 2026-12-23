@@ -11,13 +11,13 @@
 
 ## Activity Panel
 
-The ChaiRunner sidebar panel has two tabs. **Terminal** is the tmux session (as before). **Activity** is a timeline, newest first, of:
+The ChaiRunner sidebar panel has three tabs. **Terminal** is the tmux session (as before). **Chat** is the signed-in user's Fort Knox chat log, kept for good and shared by all of their devices (read-only; notifications and exchanges from before 0.8.0 are shown to every user who can open the panel). **Activity** is a timeline, newest first, of:
 
 - watchdog checks: what triggered a look, the AI's verdict and reasoning, the suggested action, whether it was passed on, and the AI's note for its next look (quiet checks without AI are hidden unless enabled);
 - scheduled jobs and alert runs: why they ran, what they changed or sent (service calls, events, notifications, follow-ups), the result, model, duration and cost, plus the full transcript (prompt, AI text and thinking, every command and its output);
 - jobs skipped by the pre-check (with the plan inputs that were compared) and alerts dropped as repeats.
 
-Data: `/data/activity/activity.jsonl` and `/data/runner/runs/`.
+Data: `/data/activity/activity.jsonl`, `/data/runner/runs/`, `/data/runner/chat_history.jsonl` and `/data/runner/chat_notifications.jsonl`.
 
 ## Security & Restricted Write Mode
 

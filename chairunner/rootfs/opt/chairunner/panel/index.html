@@ -58,12 +58,23 @@
   details > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   button.more { display: block; margin: 14px auto; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+  #chat { display: none; max-width: 800px; margin: 0 auto; padding: 12px; }
+  .msg { display: flex; margin: 8px 0; }
+  .msg.me { justify-content: flex-end; }
+  .bubble { max-width: 80%; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+  .msg.me .bubble { background: var(--chip); }
+  .msg.error .bubble { border-color: var(--crit); }
+  .bubble .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .bubble .quote { border-left: 3px solid var(--line); color: var(--muted); padding-left: 8px; margin-bottom: 4px;
+    white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.8em; overflow: hidden; }
+  .bubble .title { font-weight: 600; }
   .empty { color: var(--muted); text-align: center; padding: 30px; }
 </style>
 </head>
 <body>
 <header>
   <button class="tab active" data-tab="activity">Activity</button>
+  <button class="tab" data-tab="chat">Chat</button>
   <button class="tab" data-tab="terminal">Terminal</button>
   <span class="spacer"></span>
   <span class="meta" id="status"></span>
@@ -81,6 +92,12 @@
   <button class="more" id="more">Older</button>
 </section>
 
+<section id="chat">
+  <div class="filters"><input type="search" id="c-text" placeholder="Search the loaded messages"></div>
+  <button class="more" id="c-more" style="display:none">Older</button>
+  <div id="c-list"></div>
+</section>
+
 <section id="terminal"></section>
 
 <script>
@@ -93,6 +110,8 @@ const opened = new Set();
 function tab(name) {
   document.querySelectorAll("button.tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $("#activity").style.display = name === "activity" ? "block" : "none";
+  $("#chat").style.display = name === "chat" ? "block" : "none";
+  if (name === "chat") loadChat();
   $("#terminal").style.display = name === "terminal" ? "block" : "none";
   if (name === "terminal" && !$("#terminal iframe")) {
     $("#terminal").innerHTML = '<iframe src="terminal/" title="Terminal"></iframe>';
@@ -237,7 +256,56 @@ async function load(older = false) {
 }
 $("#more").addEventListener("click", () => load(true));
 load();
-setInterval(() => { if ($("#activity").style.display !== "none") load(); }, 30000);
+
+// --- Chat: the signed-in user's Fort Knox log (read-only)
+const chatById = new Map();
+let chatOldest = null, chatLoaded = false;
+
+function renderChat() {
+  const q = $("#c-text").value.trim().toLowerCase();
+  const msgs = [...chatById.values()].sort((a, b) => new Date(a.ts) - new Date(b.ts))
+    .filter((m) => !q || `${m.text} ${m.quote || ""} ${m.notification_title || ""}`.toLowerCase().includes(q));
+  let h = "", day = "";
+  for (const m of msgs) {
+    const when = new Date(m.ts);
+    const d = when.toLocaleDateString([], {weekday: "long", day: "numeric", month: "long", year: "numeric"});
+    if (d !== day) { h += `<div class="day">${esc(d)}</div>`; day = d; }
+    h += `<div class="msg ${m.from_user ? "me" : ""} ${m.status === "error" ? "error" : ""}"><div class="bubble">
+      ${m.quote ? `<div class="quote">${esc(m.quote)}</div>` : ""}
+      ${m.notification_title ? `<div class="meta">Notification</div><div class="title">${esc(m.notification_title)}</div>` : ""}
+      <div class="text">${esc(m.text)}</div>
+      <div class="meta">${esc(when.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}))}</div></div></div>`;
+  }
+  $("#c-list").innerHTML = h || `<div class="empty">${q ? "No loaded message matches." : "No chat messages yet."}</div>`;
+}
+
+async function loadChat(older = false) {
+  try {
+    const page = await (await fetch("api/chat?limit=100" + (older && chatOldest ? `&before=${chatOldest}` : ""))).json();
+    const before = chatById.size, height = document.documentElement.scrollHeight;
+    page.items.forEach((m) => chatById.set(m.id, m));
+    if (older || !chatLoaded) {
+      chatOldest = page.oldest ?? chatOldest;
+      $("#c-more").style.display = page.more ? "block" : "none";
+    }
+    if (chatById.size !== before || !chatLoaded) {
+      renderChat();
+      if (older) window.scrollBy(0, document.documentElement.scrollHeight - height);
+      else window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+    chatLoaded = true;
+    $("#status").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  } catch (err) {
+    $("#status").textContent = "could not load the chat";
+  }
+}
+$("#c-more").addEventListener("click", () => loadChat(true));
+$("#c-text").addEventListener("input", renderChat);
+
+setInterval(() => {
+  if ($("#activity").style.display !== "none") load();
+  if ($("#chat").style.display === "block") loadChat();
+}, 30000);
 </script>
 </body>
 </html>

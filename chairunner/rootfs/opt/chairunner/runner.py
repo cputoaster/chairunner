@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import activity
+import chatlog
 
 try:
     from zoneinfo import ZoneInfo
@@ -1060,30 +1061,8 @@ def due_followups(state: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
     return due
 
 
-CHAT_HISTORY_NAME = "chat_history.jsonl"
 MAX_CHAT_EVENT_CHARS = 18000
-
-
-def _load_recent_chat_turns(limit: int = 6) -> list[dict[str, Any]]:
-    path = STATE_DIR / CHAT_HISTORY_NAME
-    if not path.exists():
-        return []
-    turns: list[dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8").splitlines()[-limit:]:
-        try:
-            item = json.loads(raw)
-            if isinstance(item, dict):
-                turns.append(item)
-        except Exception:
-            continue
-    return turns
-
-
-def _append_chat_turn(turn: dict[str, Any]) -> None:
-    path = STATE_DIR / CHAT_HISTORY_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(turn, ensure_ascii=False) + "\n")
+MAX_QUOTE_CHARS = 1500
 
 
 def build_chat_prompt(data: dict[str, Any], recent_turns: list[dict[str, Any]], now_ts: float, tz) -> str:
@@ -1100,7 +1079,20 @@ def build_chat_prompt(data: dict[str, Any], recent_turns: list[dict[str, Any]], 
         for t in recent_turns:
             lines.append(f"User: {str(t.get('user') or '')[:400]}")
             lines.append(f"FortKnox: {str(t.get('reply') or '')[:600]}")
+        lines.append(
+            f"(Only the latest exchanges are shown. The full log is {chatlog.LOG_DIR / chatlog.HISTORY_NAME}, one JSON "
+            "object per line; search it with grep only if the homeowner refers to something older.)"
+        )
     lines.append(f"\nHomeowner message:\n{str(data.get('text') or '').strip()}")
+    quote = str(data.get("quote_text") or "").strip()
+    if quote:
+        source = str(data.get("quote_source") or "earlier message")
+        lines.append(
+            f"\nThe homeowner is replying to this {source[:60]} from {str(data.get('quote_ts') or '?')[:40]}:\n"
+            f"{quote[:MAX_QUOTE_CHARS]}"
+        )
+        if "notification" in source:
+            lines.append("(`decision_log.jsonl` may say why it was sent.)")
     lines.append("\n" + ONE_SHOT_RULES)
     return "\n".join(lines)
 
@@ -1307,7 +1299,8 @@ class Runner:
         req_id = str(data.get("request_id") or uuid.uuid4().hex)
         conv_id = str(data.get("conversation_id") or "default")
         user_text = str(data.get("text") or "").strip()
-        recent = _load_recent_chat_turns(6)
+        user_id = str(ev.get("user_id") or "")
+        recent = chatlog.recent_exchanges(user_id, 6)
         prompt = build_chat_prompt(data, recent, now_ts, tz)
         model = resolve_model(str(data.get("model") or "plan"), str(opts.get("agent_profile") or "antigravity"), opts)
         timeout_s = int(float(cfg.get("job_timeout_minutes", 15)) * 60)
@@ -1329,9 +1322,21 @@ class Runner:
                 reply = "ChaiRunner encountered an error processing your request. Check the ChaiRunner Activity log."
 
         status = "ok" if ok else "error"
+        # Log first: a phone that missed the reply event finds the answer in the log on its next sync
+        try:
+            chatlog.add_exchange(
+                request_id=req_id,
+                user_id=user_id,
+                user=user_text,
+                reply=reply,
+                status=status,
+                asked_iso=str(data.get("ts") or ""),
+                room_context=str(data.get("room_context") or ""),
+                quote=str(data.get("quote_text") or "")[:MAX_QUOTE_CHARS],
+            )
+        except OSError as exc:
+            log(f"chat log write failed: {exc}")
         post_chat_response(req_id, reply, status=status, conversation_id=conv_id)
-        if ok:
-            _append_chat_turn({"ts": now_ts, "request_id": req_id, "user": user_text, "reply": reply})
         pending = self.state.get("pending") or []
         self.state["pending"] = [p for p in pending if p is not item]
 
