@@ -51,6 +51,57 @@ For things that must not stay changed if the agent stops (a valve, a thermostat,
   and `leases` with each restore call), so a Home Assistant automation can restore them itself if the add-on stops.
   The sensor is not kept across Home Assistant restarts; the bridge writes it again within 20 seconds.
 
+## Chat for Users Without Admin Rights
+
+Home Assistant lets only administrators fire events, so the app's normal chat works for administrators only. With
+`guest_chat: true` (Claude Code profile) other users can chat too, through two scripts that run with the caller's
+identity. The bridge asks Home Assistant who is an administrator; everybody else, and anybody it doesn't know, gets the
+guest chat:
+
+- the AI run has **no tools**, no workspace files and no instructions beyond a short fixed prompt, so it can't run
+  commands, change anything or read other people's chats, whatever a message says;
+- it sees the current state of `guest_chat_entities` and that user's last 6 exchanges;
+- `guest_chat_daily_limit` answered messages per user and day, with the light model;
+- the log is separate (`/data/runner/chat_guests.jsonl`), each guest sees only their own, and the Activity log notes who
+  chatted and the cost but not the text. Anyone with access to the add-on's files can still read it.
+
+Add the scripts as a Home Assistant package:
+
+```yaml
+script:
+  fortknox_chat:
+    alias: Fort Knox chat
+    mode: parallel
+    max: 10
+    sequence:
+      - event: chairunner_chat_request
+        event_data:
+          request_id: "{{ request_id | default('') | string }}"
+          text: "{{ text | default('') | string | truncate(1000, true) }}"
+          ts: "{{ ts | default('') | string }}"
+          quote_text: "{{ quote_text | default('') | string | truncate(1000, true) }}"
+  fortknox_chat_history:
+    alias: Fort Knox chat history
+    mode: parallel
+    max: 10
+    sequence:
+      - event: chairunner_chat_history_request
+        event_data:
+          request_id: "{{ request_id | default('') | string }}"
+          after: "{{ after | default(0) | float(0) }}"
+      - wait_for_trigger:
+          - trigger: event
+            event_type: chairunner_chat_history
+            event_data:
+              request_id: "{{ request_id | default('') | string }}"
+        timeout: 10
+        continue_on_timeout: false
+      - variables:
+          page: "{{ wait.trigger.event.data }}"
+      - stop: done
+        response_variable: page
+```
+
 ## Using `ha-api` and Event Triggers
 
 Available commands inside the agent workspace (`/data/workspace`):

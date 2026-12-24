@@ -33,6 +33,8 @@ from typing import Any, Callable
 
 import activity
 import chatlog
+import guestchat
+import watchdog
 
 try:
     from zoneinfo import ZoneInfo
@@ -1293,8 +1295,67 @@ class Runner:
                 log(f"dropping event after {MAX_ATTEMPTS} failed runs: {json.dumps(p['event'])[:200]}")
         self.state["pending"] = keep
 
+    def run_guest_chat(self, item: dict[str, Any], opts: dict[str, Any], now_ts: float, tz) -> None:
+        """Chat of a user without admin rights: no tools, own log, no reply event (their app reads the log)."""
+        ev = item["event"]
+        data = ev.get("data") or {}
+        user_id = str(ev.get("user_id") or "")
+        text = str(data.get("text") or "").strip()[: guestchat.MAX_TEXT_CHARS]
+        quote = str(data.get("quote_text") or "").strip()[: guestchat.MAX_QUOTE_CHARS]
+        who = str(ev.get("user_name") or "") or "unknown user"
+        self.state["pending"] = [p for p in self.state.get("pending") or [] if p is not item]
+        if not user_id or not text:
+            log("guest chat: request without user or text ignored")
+            return
+        profile = str(opts.get("agent_profile") or "")
+        try:
+            limit = max(0, int(opts.get("guest_chat_daily_limit", guestchat.DEFAULT_DAILY_LIMIT)))
+        except (TypeError, ValueError):
+            limit = guestchat.DEFAULT_DAILY_LIMIT
+        earlier = chatlog.guest_exchanges(user_id)
+        answered = [e for e in earlier if e.get("status") == "ok"]
+        cost, status = None, "ok"
+        started = time.time()
+        if not opts.get("guest_chat"):
+            reply, status = "The chat is not switched on for your account. Ask an administrator of the house.", "error"
+        elif profile != "claude_code":
+            reply, status = "The chat for your account needs ChaiRunner's Claude Code profile.", "error"
+        elif guestchat.used_today(answered, now_ts, tz) >= limit:
+            reply, status = f"That was your {limit} messages for today. You can chat again tomorrow.", "error"
+        elif self.dry_run:
+            reply = f"[dry-run] Echo: {text}"
+        else:
+            try:
+                facts = guestchat.house_data(watchdog.fetch_states(), opts.get("guest_chat_entities") or [])
+            except Exception as exc:
+                log(f"guest chat: no house data ({exc})")
+                facts = ""
+            prompt = guestchat.build_prompt(text, quote, answered[-6:], facts, _local_str(now_ts, tz))
+            claude = shutil.which("claude") or "/data/.local/bin/claude"
+            ok, reply, env = guestchat.ask(claude, prompt, resolve_model("light", profile, opts), parse_stream)
+            cost = env.get("total_cost_usd")
+            if not ok:
+                reply, status = "I couldn't answer that just now. Please try again later.", "error"
+        chatlog.add_exchange(
+            request_id=str(data.get("request_id") or uuid.uuid4().hex)[:64],
+            user_id=user_id,
+            user=text,
+            reply=reply,
+            status=status,
+            asked_iso=str(data.get("ts") or "")[:40],
+            quote=quote,
+            guest=True,
+        )
+        log(f"guest chat: {who}: {status} in {time.time() - started:.0f}s")
+        activity.record(
+            "runner", "guest_chat", f"Chat with {who} (no tools, text not recorded here)", ok=status == "ok", cost_usd=cost
+        )
+
     def run_chat_request(self, item: dict[str, Any], cfg: dict[str, Any], opts: dict[str, Any], now_ts: float, tz) -> None:
         ev = item["event"]
+        if ev.get("guest", True):
+            self.run_guest_chat(item, opts, now_ts, tz)
+            return
         data = ev.get("data") or {}
         req_id = str(data.get("request_id") or uuid.uuid4().hex)
         conv_id = str(data.get("conversation_id") or "default")

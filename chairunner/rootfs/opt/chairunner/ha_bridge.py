@@ -28,6 +28,9 @@ logger = logging.getLogger("chairunner.bridge")
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 LEASE_TICK_SECONDS = 20
+GUEST_REPLY_DELAY = 0.4
+USERS_REFRESH_SECONDS = 600
+WS_USERS_ID_BASE = 1000
 LEASE_PUBLISH_SECONDS = 300
 LEASE_SENSOR = "sensor.chairunner_leases"
 LEASE_NOTIFY_AFTER_FAILURES = 3
@@ -176,6 +179,20 @@ class EventProcessor:
             or os.environ.get("CHAIRUNNER_PUSH_DEVICES_PATH", "/data/workspace/push_devices.json")
         )
         self.last_emitted: dict[str, float] = {}
+        self.users: dict[str, dict[str, Any]] = {}
+
+    def set_users(self, listing: Any) -> None:
+        """Remember who is an administrator (result of config/auth/list)."""
+        if not isinstance(listing, list):
+            return
+        self.users = {
+            str(u.get("id")): {
+                "name": str(u.get("name") or ""),
+                "admin": bool(u.get("is_active")) and (bool(u.get("is_owner")) or "system-admin" in (u.get("group_ids") or [])),
+            }
+            for u in listing
+            if isinstance(u, dict) and u.get("id")
+        }
 
     def _upsert_push_device(self, data: dict[str, Any], ts: str) -> None:
         device_id = str(data.get("device_id") or "").strip()
@@ -228,6 +245,11 @@ class EventProcessor:
             user_id = (event.get("context") or {}).get("user_id")
             if user_id:
                 payload["user_id"] = user_id
+            if event_type == "chairunner_chat_request":
+                # Only users Home Assistant lists as administrators get the AI that can act (unknown = guest)
+                user = self.users.get(str(user_id or "")) or {}
+                payload["guest"] = not user.get("admin")
+                payload["user_name"] = str(user.get("name") or "")
             self._append(payload)
             return payload
 
@@ -793,8 +815,11 @@ class HABridgeApp:
             after = float(data.get("after") or 0.0)
         except (TypeError, ValueError):
             after = 0.0
+        guest = not (self.event_processor.users.get(str(user_id)) or {}).get("admin")
+        if guest:
+            await asyncio.sleep(GUEST_REPLY_DELAY)  # the guest's script starts waiting right after its request
         try:
-            page = await asyncio.to_thread(chatlog.page_after, user_id, after)
+            page = await asyncio.to_thread(chatlog.page_after, user_id, after, guest=guest)
             resp = await self._proxy_rest(
                 "POST", "/events/chairunner_chat_history", json_body={"request_id": request_id, **page}
             )
@@ -857,6 +882,9 @@ class HABridgeApp:
                             "event_type": "chairunner_chat_history_request",
                         }
                     )
+                    users_msg_id = WS_USERS_ID_BASE
+                    await ws.send_json({"id": users_msg_id, "type": "config/auth/list"})
+                    users_asked = time.monotonic()
                     self.ws_connected = True
                     backoff = 2
                     logger.info("Connected to Home Assistant WebSocket event stream.")
@@ -864,6 +892,16 @@ class HABridgeApp:
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             payload = json.loads(msg.data)
+                            if time.monotonic() - users_asked > USERS_REFRESH_SECONDS:
+                                users_msg_id += 1
+                                users_asked = time.monotonic()
+                                await ws.send_json({"id": users_msg_id, "type": "config/auth/list"})
+                            if payload.get("type") == "result" and payload.get("id") == users_msg_id:
+                                if payload.get("success"):
+                                    self.event_processor.set_users(payload.get("result"))
+                                else:
+                                    logger.warning("User list not available: %s", payload.get("error"))
+                                continue
                             if payload.get("type") == "result" and payload.get("id") == 5:
                                 self.own_user_id = ((payload.get("result") or {}).get("id")) or None
                                 continue

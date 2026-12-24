@@ -16,6 +16,21 @@ configuration:
     description: >-
       Cheaper model for jobs marked "light" in jobs.json (frequent checks).
       Default: haiku for Claude Code, the watchdog model for Antigravity.
+  guest_chat:
+    name: Chat for Users Without Admin Rights
+    description: >-
+      Lets household members without administrator rights chat about the house.
+      Their AI run has no tools: it can't run commands, change anything or see
+      other people's chats. Needs the Claude Code profile and two Home
+      Assistant scripts (see the documentation).
+  guest_chat_daily_limit:
+    name: Guest Chat Messages per Day
+    description: Maximum answered messages per user and day.
+  guest_chat_entities:
+    name: Guest Chat Entities
+    description: >-
+      Entity IDs or patterns (e.g. sensor.*_temperature) whose current state
+      the guest chat may use. Leave out anything they should not ask about.
   runner_mode:
     name: Runner Mode
     description: >-

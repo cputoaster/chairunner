@@ -1,5 +1,5 @@
 name: "ChaiRunner"
-version: "0.8.0"
+version: "0.9.0"
 slug: "chairunner"
 description: "Guarded Home Assistant REST/WebSocket to AI CLI bridge (Antigravity, Claude Code, OpenCode, or custom)"
 url: "https://github.com/cputoaster/chairunner"
@@ -37,6 +37,9 @@ options:
   watchdog_model: "gemini-4-hydrogen-low"
   extra_env: []
   resume_on_restart: false
+  guest_chat: false
+  guest_chat_daily_limit: 30
+  guest_chat_entities: []
 schema:
   agent_profile: list(antigravity|claude_code|opencode|custom)
   model: str?
@@ -48,6 +51,10 @@ schema:
   local_llm_model: str?
   local_llm_api_key: password?
   extra_env:
+    - str
+  guest_chat: bool?
+  guest_chat_daily_limit: int(0,1000)?
+  guest_chat_entities:
     - str
   mode: list(restricted_write|active|shadow)
   allowed_service_domains:

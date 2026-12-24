@@ -4,11 +4,12 @@ Written by runner.py (exchanges) and notify.py (notifications); read by ha_bridg
 and runner.py (the last few exchanges as AI context). Append-only JSON lines in /data/runner:
 
   chat_history.jsonl        {ts, asked_iso, request_id, user_id, user, reply, status, room_context?, quote?}
+  chat_guests.jsonl         same, for users without admin rights (guestchat.py)
   chat_notifications.jsonl  {ts, iso, id, title, body, room_id?}
 
 `user_id` is the Home Assistant user who sent the message, taken from the event's context (set by Home Assistant, not
 by the app). Each user sees their own exchanges; entries without a user (older versions) and notifications, which go to
-every phone, are visible to all users who can reach the log (Home Assistant admins).
+every phone, are visible to all Home Assistant admins. Guests see only their own exchanges.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Any
 
 LOG_DIR = Path(os.environ.get("CHAIRUNNER_RUNNER_DIR", "/data/runner"))
 HISTORY_NAME = "chat_history.jsonl"
+GUESTS_NAME = "chat_guests.jsonl"
 NOTIFICATIONS_NAME = "chat_notifications.jsonl"
 PAGE_CHARS = 18000  # keeps one Home Assistant event below its 32 KB limit for normal text
 
@@ -58,6 +60,7 @@ def add_exchange(
     room_context: str = "",
     quote: str = "",
     ts: float | None = None,
+    guest: bool = False,
     log_dir: Path | None = None,
 ) -> None:
     entry: dict[str, Any] = {
@@ -73,7 +76,7 @@ def add_exchange(
         entry["room_context"] = room_context
     if quote:
         entry["quote"] = quote
-    _append((log_dir or LOG_DIR) / HISTORY_NAME, entry)
+    _append((log_dir or LOG_DIR) / (GUESTS_NAME if guest else HISTORY_NAME), entry)
 
 
 def add_notification(
@@ -98,6 +101,11 @@ def recent_exchanges(user_id: str | None, limit: int = 6, log_dir: Path | None =
         if _visible(t, user_id) and str(t.get("status") or "ok") == "ok"
     ]
     return turns[-limit:]
+
+
+def guest_exchanges(user_id: str, log_dir: Path | None = None) -> list[dict[str, Any]]:
+    """All of one guest's exchanges, oldest first."""
+    return [t for t in _read((log_dir or LOG_DIR) / GUESTS_NAME) if user_id and t.get("user_id") == user_id]
 
 
 def _iso(ts: float) -> str:
@@ -139,19 +147,22 @@ def _messages(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return [question, answer]
 
 
-def _entries(user_id: str | None, log_dir: Path | None) -> list[dict[str, Any]]:
+def _entries(user_id: str | None, log_dir: Path | None, guest: bool = False) -> list[dict[str, Any]]:
+    if guest:
+        return sorted(guest_exchanges(user_id or "", log_dir), key=lambda e: float(e["ts"]))
     base = log_dir or LOG_DIR
     entries = [e for e in _read(base / HISTORY_NAME) if _visible(e, user_id)] + _read(base / NOTIFICATIONS_NAME)
     return sorted(entries, key=lambda e: float(e["ts"]))
 
 
 def page_after(
-    user_id: str | None, after: float = 0.0, max_chars: int = PAGE_CHARS, log_dir: Path | None = None
+    user_id: str | None, after: float = 0.0, max_chars: int = PAGE_CHARS, log_dir: Path | None = None,
+    guest: bool = False,
 ) -> dict[str, Any]:
     """Messages logged after `after`, oldest first, up to about `max_chars`; `cursor` is the next `after`."""
     items: list[dict[str, Any]] = []
     cursor, size, more = after, 0, False
-    for entry in _entries(user_id, log_dir):
+    for entry in _entries(user_id, log_dir, guest):
         ts = float(entry["ts"])
         if ts <= after:
             continue

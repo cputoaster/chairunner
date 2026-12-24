@@ -4,6 +4,16 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] - 2026-12-24
+
+### Added
+- **Guest chat** (`guest_chat`, off by default): Home Assistant users without administrator rights can chat with a
+  separate AI run that has no tools and sees only `guest_chat_entities`, with a daily limit per user and its own log.
+  See "Chat for Users Without Admin Rights" in the documentation for the two scripts it needs.
+
+### Changed
+- A chat request gets the normal AI, which can act, only if Home Assistant lists its user as an administrator.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

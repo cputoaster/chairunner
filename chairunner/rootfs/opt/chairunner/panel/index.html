@@ -138,7 +138,7 @@ function fmtDay(e) {
 }
 function sourceLabel(e) {
   if (e.source === "watchdog") return e.kind === "quiet" ? "watchdog (no AI)" : "watchdog AI";
-  return {job: "job", events: "alert run", skipped: "job skipped", suppressed: "alert dropped", script: "script (no AI)"}[e.kind] || e.source;
+  return {job: "job", events: "alert run", skipped: "job skipped", suppressed: "alert dropped", script: "script (no AI)", guest_chat: "guest chat"}[e.kind] || e.source;
 }
 function list(items) {
   if (!items || !items.length) return "";

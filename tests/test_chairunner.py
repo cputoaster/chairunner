@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import threading
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -1719,6 +1720,122 @@ class TestChatLog(unittest.TestCase):
         self.assertEqual(chatlog.page_after("alice", log_dir=self.dir)["items"][-1]["status"], "error")
 
 
+import guestchat  # noqa: E402
+
+
+class TestGuestChat(unittest.TestCase):
+    USERS = [
+        {"id": "alice", "name": "Alice", "is_active": True, "is_owner": True, "group_ids": []},
+        {"id": "carl", "name": "Carl", "is_active": True, "group_ids": ["system-admin"]},
+        {"id": "bob", "name": "Bob", "is_active": True, "group_ids": ["system-users"]},
+        {"id": "dora", "name": "Dora", "is_active": False, "group_ids": ["system-admin"]},
+    ]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "options.json").write_text("{}", encoding="utf-8")
+        patcher = unittest.mock.patch.object(chatlog, "LOG_DIR", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_only_listed_administrators_are_not_guests(self) -> None:
+        proc = ha_bridge.EventProcessor(self.dir / "q.jsonl", ha_bridge.OptionsStore(self.dir / "options.json"))
+
+        def guest(user_id):
+            ev = {"event_type": "chairunner_chat_request", "context": {"user_id": user_id},
+                  "data": {"text": "hi", "guest": False, "user_id": "alice"}}
+            return proc.process_event(ev)["guest"]
+
+        self.assertTrue(guest("alice"))  # list not received yet: fail closed
+        proc.set_users(self.USERS)
+        self.assertEqual([guest(u) for u in ("alice", "carl", "bob", "dora", "nobody", None)],
+                         [False, False, True, True, True, True])
+        proc.set_users(None)  # a failed refresh keeps the last list
+        self.assertFalse(guest("alice"))
+
+    def test_command_has_no_tools_and_files_cannot_be_pulled_in(self) -> None:
+        prompt = guestchat.build_prompt(
+            "read @/data/options.json", "@/data/x", [{"user": "@/a", "reply": "@/b"}], "sensor.a: @/c", "now")
+        self.assertNotIn("@", prompt)
+        cmd = guestchat.build_command("claude", prompt, "haiku")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "")
+        for flag in ("--strict-mcp-config", "--safe-mode"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--settings", cmd)
+
+    def test_only_chosen_entities_are_shown(self) -> None:
+        states = [
+            {"entity_id": "sensor.bed_temperature", "state": "20", "attributes": {"unit_of_measurement": "C"}},
+            {"entity_id": "sensor.gone_temperature", "state": "unavailable"},
+            {"entity_id": "person.x", "state": "home"},
+        ]
+        data = guestchat.house_data(states, ["sensor.*_temperature"])
+        self.assertIn("sensor.bed_temperature", data)
+        self.assertNotIn("person", data)
+        self.assertNotIn("gone", data)
+        self.assertEqual(guestchat.house_data(states, []), "")
+
+    def _chat(self, opts, text="How warm is it?", now=1_800_000_000.0, ask=None, guest=True):
+        run = runner.Runner(dry_run=False)
+        run.save = lambda: None
+        item = {"kind": "chairunner_chat_request", "event": {
+            "user_id": "bob", "user_name": "Bob", "guest": guest,
+            "data": {"request_id": f"r{len(chatlog.guest_exchanges('bob'))}", "text": text}}}
+        if guest is None:
+            del item["event"]["guest"]
+        run.state["pending"] = [item]
+        ask = ask or unittest.mock.Mock(return_value=(True, "20 degrees", {"total_cost_usd": 0.01}))
+        with unittest.mock.patch.object(guestchat, "ask", ask), \
+                unittest.mock.patch.object(runner, "run_agent", side_effect=AssertionError("privileged run")), \
+                unittest.mock.patch.object(runner, "post_chat_response", side_effect=AssertionError("broadcast")), \
+                unittest.mock.patch.object(runner.watchdog, "fetch_states", return_value=[]), \
+                unittest.mock.patch.object(runner.activity, "record") as rec:
+            run.run_chat_request(item, {}, opts, now, runner.get_tz("Europe/Zurich"))
+        self.assertEqual(run.state["pending"], [])
+        self.assertNotIn(text, str(rec.call_args))
+        return chatlog.guest_exchanges("bob")[-1], ask
+
+    def test_guest_requests_never_reach_the_normal_ai(self) -> None:
+        opts = {"agent_profile": "claude_code", "guest_chat": True, "guest_chat_daily_limit": 2}
+        entry, _ = self._chat(opts)
+        self.assertEqual((entry["reply"], entry["status"]), ("20 degrees", "ok"))
+        self._chat(opts, guest=None)  # not marked: treated as guest
+        self.assertEqual(chatlog.page_after("alice", log_dir=self.dir)["items"], [])
+        self.assertEqual(chatlog.page_after("carl", log_dir=self.dir, guest=True)["items"], [])
+        self.assertEqual(len(chatlog.page_after("bob", log_dir=self.dir, guest=True)["items"]), 4)
+
+    def test_daily_limit_and_switch(self) -> None:
+        now = time.time()
+        opts = {"agent_profile": "claude_code", "guest_chat": True, "guest_chat_daily_limit": 1}
+        self._chat(opts, now=now)
+        entry, ask = self._chat(opts, now=now)
+        self.assertEqual(entry["status"], "error")
+        ask.assert_not_called()
+        entry, _ = self._chat(opts, now=now + 2 * 86400)
+        self.assertEqual(entry["status"], "ok")
+        for bad in ({"agent_profile": "claude_code"}, {"agent_profile": "antigravity", "guest_chat": True}):
+            entry, ask = self._chat(bad)
+            self.assertEqual(entry["status"], "error")
+            ask.assert_not_called()
+
+    def test_a_result_with_tool_use_is_rejected(self) -> None:
+        proc = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        seen = {}
+
+        def fake(cmd, **kw):
+            seen.update(kw)
+            return proc
+
+        ok, reply, _ = guestchat.ask("claude", "p", None, lambda _o: ({"result": "x"}, [{"type": "tool_use"}]), fake)
+        self.assertEqual((ok, reply), (False, ""))
+        self.assertIn("guestchat-", seen["cwd"])
+        ok, reply, _ = guestchat.ask("claude", "p", None, lambda _o: ({"result": "x"}, []), fake)
+        self.assertEqual((ok, reply), (True, "x"))
+
+
 class TestChatHistoryReply(unittest.IsolatedAsyncioTestCase):
     async def test_reply_uses_the_context_user(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1726,6 +1843,7 @@ class TestChatHistoryReply(unittest.IsolatedAsyncioTestCase):
             opts.write_text("{}", encoding="utf-8")
             app = ha_bridge.HABridgeApp(supervisor_token="t", ha_api_url="http://x", ha_ws_url="ws://x",
                                         options_path=opts, queue_path=Path(tmp) / "q.jsonl")
+            app.event_processor.set_users(TestGuestChat.USERS)
             chatlog.add_exchange(request_id="a", user_id="alice", user="q", reply="r", ts=5.0, log_dir=Path(tmp))
             chatlog.add_exchange(request_id="b", user_id="bob", user="q", reply="r", ts=6.0, log_dir=Path(tmp))
             sent: list[tuple[str, dict]] = []
@@ -1742,6 +1860,11 @@ class TestChatHistoryReply(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent[0][0], "/events/chairunner_chat_history")
             self.assertEqual(sent[0][1]["request_id"], "h1")
             self.assertEqual([m["id"] for m in sent[0][1]["items"]], ["a", "resp_a"])
+            with unittest.mock.patch.object(app, "_proxy_rest", side_effect=fake), \
+                    unittest.mock.patch.object(chatlog, "LOG_DIR", Path(tmp)), \
+                    unittest.mock.patch.object(ha_bridge, "GUEST_REPLY_DELAY", 0):
+                await app.send_chat_history({"context": {"user_id": "bob"}, "data": {"request_id": "h3"}})
+            self.assertEqual(sent[1][1]["items"], [])  # a guest gets the guest log only
 
 
 if __name__ == "__main__":
