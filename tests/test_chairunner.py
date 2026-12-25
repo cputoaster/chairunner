@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import sys
@@ -16,6 +18,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "chairunner" / "rootfs" / "o
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ha_bridge  # noqa: E402
+import resolve  # noqa: E402
 import opencode_config  # noqa: E402
 import runner  # noqa: E402
 import activity  # noqa: E402
@@ -1865,6 +1868,175 @@ class TestChatHistoryReply(unittest.IsolatedAsyncioTestCase):
                     unittest.mock.patch.object(ha_bridge, "GUEST_REPLY_DELAY", 0):
                 await app.send_chat_history({"context": {"user_id": "bob"}, "data": {"request_id": "h3"}})
             self.assertEqual(sent[1][1]["items"], [])  # a guest gets the guest log only
+
+
+class TestNotificationState(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.states: dict[str, dict] = {}
+        self.local: list[tuple[str, dict]] = []
+
+        def local_ws(payload, bridge_url="", event_type="chairunner_notify"):
+            self.local.append((event_type, payload))
+            return True, "HTTP 200"
+
+        for target, name, value in (
+            (chatlog, "LOG_DIR", self.dir),
+            (notify, "send_local_ws", local_ws),
+            (notify, "fetch_state", lambda e, bridge_url="": self.states.get(e)),
+            (notify, "check_conditions", lambda raw, _orig=notify.check_conditions: _orig(raw, self.states.get)),
+        ):
+            patcher = unittest.mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def co2(self, value) -> None:
+        self.states["sensor.co2"] = {"state": str(value), "attributes": {"unit_of_measurement": "ppm"}}
+
+    def send(self, *args: str) -> dict:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.code = notify.main([*args, "--no-fcm"] if "--title" in args else list(args))
+        return json.loads(out.getvalue())
+
+    def bridge(self) -> ha_bridge.HABridgeApp:
+        opts = self.dir / "options.json"
+        opts.write_text("{}", encoding="utf-8")
+        app = ha_bridge.HABridgeApp(supervisor_token="t", ha_api_url="http://x", ha_ws_url="ws://x",
+                                    options_path=opts, queue_path=self.dir / "q.jsonl")
+
+        async def get_state(entity_id):
+            return self.states.get(entity_id)
+
+        app._get_state = get_state
+        return app
+
+    def shown(self) -> dict[str, str | None]:
+        return {m["notification_title"]: m.get("notification_state") for m in chatlog.page_after("a")["items"]}
+
+    def test_conditions(self) -> None:
+        conds = resolve.parse("sensor.a < 1200 and climate.b[current_temperature] >= 19.5")
+        self.assertEqual([resolve.text(c) for c in conds],
+                         ["sensor.a < 1200", "climate.b[current_temperature] >= 19.5"])
+        a, b = conds
+        self.assertTrue(resolve.holds(a, {"state": "1199.9"}))
+        self.assertFalse(resolve.holds(a, {"state": "1200"}))
+        self.assertTrue(resolve.holds(b, {"state": "heat", "attributes": {"current_temperature": 19.5}}))
+        for missing in (None, {"state": "unavailable"}, {"state": "unknown"}, {"state": "text"}):
+            self.assertFalse(resolve.holds(a, missing))
+        self.assertFalse(resolve.holds(resolve.parse("lock.x != unlocked")[0], {"state": "unavailable"}))
+        self.assertTrue(resolve.holds(resolve.parse("lock.x == 'Locked'")[0], {"state": "locked"}))
+        for bad in ("co2 is fine", "sensor.a < low", "sensor.a <", "{{ states('sensor.a') }}"):
+            with self.assertRaises(ValueError):
+                resolve.parse(bad)
+        self.assertEqual([resolve.parse_hold(h) for h in ("90s", "5m", "2h", "7")], [1.5, 5, 120, 7])
+
+    async def test_closes_itself_after_the_hold_time(self) -> None:
+        self.co2(2100)
+        nid = self.send("--title", "CO2", "--body", "Air", "--resolve-when", "sensor.co2 < 1200")["notification_id"]
+        cursor = chatlog.page_after("a")["cursor"]
+        app = self.bridge()
+        with unittest.mock.patch.object(ha_bridge.activity, "record"):
+            self.assertEqual(await app.notification_tick(0), [])
+            self.co2(1100)
+            self.assertEqual(await app.notification_tick(60), [])
+            self.co2("unavailable")  # starts over
+            self.assertEqual(await app.notification_tick(120), [])
+            self.co2(850)
+            self.assertEqual(await app.notification_tick(180), [])
+            self.assertEqual(await app.notification_tick(420), [])
+            self.assertEqual(await app.notification_tick(480), [nid])
+            self.assertEqual(await app.notification_tick(540), [])
+        self.assertEqual(self.local[-1][0], "chairunner_notify_clear")
+        self.assertEqual(self.local[-1][1]["notification_ids"], nid)
+        # the change reaches devices that already had the message, as the same message
+        [msg] = chatlog.page_after("a", cursor)["items"]
+        self.assertEqual((msg["id"], msg["text"], msg["notification_state"], msg["notification_note"]),
+                         (f"notif_{nid}", "Air", "resolved", "850 ppm"))
+
+    def test_same_topic_replaces(self) -> None:
+        first = self.send("--title", "one", "--body", "b", "--topic", "co2")
+        self.send("--title", "other", "--body", "b", "--topic", "door")
+        second = self.send("--title", "two", "--body", "b", "--topic", "co2")
+        self.assertEqual(second["replaced"], [first["notification_id"]])
+        self.assertEqual(self.local[-1][1]["replaces"], first["notification_id"])
+        self.assertEqual(self.shown(), {"one": "replaced", "other": "open", "two": "open"})
+        self.assertEqual(self.send("--resolve", "co2", "--note", "aired")["state"], "resolved")
+        self.assertEqual(self.shown()["two"], "resolved")
+        self.send("--resolve", "co2")
+        self.assertEqual(self.code, 1)
+        self.assertEqual([n["title"] for n in self.send("--list")], ["other"])
+
+    def test_unusable_condition_never_stops_the_notification(self) -> None:
+        self.co2(800)
+        for cond, why in (("sensor.co2 < 1200", "already true"), ("sensor.nope < 1", "does not exist"),
+                          ("whatever", "not a condition")):
+            res = self.send("--title", cond, "--body", "b", "--resolve-when", cond)
+            self.assertIn(why, res["warning"])
+            self.assertEqual(self.shown()[cond], "open")
+        self.assertNotIn("resolve_when", chatlog.open_notifications()[0])
+        self.send("--title", "fyi", "--body", "b", "--info")
+        self.assertIsNone(self.shown()["fyi"])
+
+    def test_old_log_lines_and_place_in_the_chat_tab(self) -> None:
+        (self.dir / chatlog.NOTIFICATIONS_NAME).write_text(
+            '{"ts": 1, "iso": "2026-01-01T00:00:00+00:00", "id": "old", "title": "Old", "body": "b"}\n'
+            '{"ts": 2, "iso": "2026-01-01T00:01:00+00:00", "id": "n", "title": "N", "body": "b", "state": "open"}\n'
+            '{"ts": 5, "id": "gone", "state": "resolved"}\n', encoding="utf-8")
+        chatlog.add_exchange(request_id="r", user_id="a", user="q", reply="r", ts=3)
+        chatlog.set_notification_state("n", "resolved", "ok")
+        page = chatlog.page_before("a")
+        self.assertEqual([m["id"] for m in page["items"]], ["notif_old", "notif_n", "r", "resp_r"])
+        self.assertNotIn("notification_state", page["items"][0])
+        self.assertEqual(page["oldest"], 1)
+
+    async def test_done_in_the_app(self) -> None:
+        nid = self.send("--title", "Door", "--body", "b")["notification_id"]
+        app = self.bridge()
+        app.event_processor.set_users(TestGuestChat.USERS)
+        await app.mark_notification_done({"context": {"user_id": "bob"}, "data": {"notification_id": nid}})
+        self.assertEqual(self.shown()["Door"], "open")
+        await app.mark_notification_done({"context": {"user_id": "alice"}, "data": {"notification_id": nid}})
+        self.assertEqual(self.shown()["Door"], "done")
+
+    def test_silent_push_only_to_apps_that_know_it(self) -> None:
+        devices = self.dir / "devices.json"
+        sa = self.dir / "sa.json"
+        sa.write_text('{"project_id": "p"}', encoding="utf-8")
+        listed = [{"device_id": "old", "fcm_token": "t1"}, {"device_id": "new", "fcm_token": "t2", "supports_clear": True}]
+        notify.save_push_devices(listed, devices)
+        sent = []
+
+        class _Resp:
+            status = 200
+            __enter__ = lambda self: self  # noqa: E731
+            __exit__ = lambda self, *a: None  # noqa: E731
+
+        with unittest.mock.patch.object(notify, "fetch_fcm_access_token", return_value="x"), \
+                unittest.mock.patch.object(notify.urllib.request, "urlopen",
+                                           side_effect=lambda req, timeout=0: sent.append(json.loads(req.data)) or _Resp()):
+            res = notify._send_fcm(lambda t: notify.build_clear_payload(token=t, notification_ids=["a", "b"], state="resolved"),
+                                   wanted=lambda d: bool(d.get("supports_clear")), sa_path=sa, devices_path=devices)
+        self.assertEqual((res["sent"], res["devices"]), (1, 2))
+        self.assertEqual(sent[0]["message"]["token"], "t2")
+        self.assertEqual(sent[0]["message"]["data"]["notification_ids"], "a,b")
+        self.assertTrue(all(isinstance(v, str) for v in sent[0]["message"]["data"].values()))
+        self.assertEqual(notify.load_push_devices(devices), listed)
+
+    def test_prompts_name_what_is_open(self) -> None:
+        tz = runner.get_tz("Europe/Zurich")
+        now = time.time()
+        self.assertNotIn("Open notifications", runner.build_job_prompt({"name": "j", "prompt": "p"}, [], now, tz))
+        nid = self.send("--title", "Bathroom window", "--body", "b", "--topic", "bath_window")["notification_id"]
+        for prompt in (
+            runner.build_job_prompt({"name": "j", "prompt": "p"}, [], now, tz),
+            runner.build_events_prompt([], {}, now, tz),
+            runner.build_chat_prompt({"text": "hi"}, [], now, tz),
+        ):
+            self.assertIn(f"id {nid}, topic bath_window", prompt)
+        self.assertNotIn(nid, runner.build_job_prompt({"name": "j", "prompt": "p"}, [], now + 80 * 3600, tz))
 
 
 if __name__ == "__main__":

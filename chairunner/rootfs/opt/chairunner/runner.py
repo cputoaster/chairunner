@@ -33,6 +33,7 @@ from typing import Any, Callable
 
 import activity
 import chatlog
+import notify
 import guestchat
 import watchdog
 
@@ -776,7 +777,7 @@ def parse_stream(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return envelope, steps
 
 
-ACTION_MARKERS = ("ha-api call-service", "ha-api fire-event", "ha-api notify", "ha-api release", "ha-followup")
+ACTION_MARKERS = ("ha-api call-service", "ha-api fire-event", "ha-api notify", "ha-api release", "ha-followup", "fortknox-notify")
 
 
 def extract_actions(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -787,7 +788,7 @@ def extract_actions(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if step.get("type") != "tool_use":
             continue
         command = str((step.get("input") or {}).get("command") or "")
-        if any(marker in command for marker in ACTION_MARKERS):
+        if any(marker in command for marker in ACTION_MARKERS) and "fortknox-notify --list" not in command:
             res = results.get(step.get("id")) or {}
             actions.append({
                 "command": command[:1000],
@@ -821,6 +822,28 @@ ONE_SHOT_RULES = (
 )
 
 
+def open_notifications_text(now_ts: float, limit: int = 10) -> str:
+    """What is still open on the phones, so runs close or update it instead of sending the same thing again."""
+    try:
+        items = [n for n in notify.list_open(now_ts) if n["age_hours"] < OPEN_NOTIFICATION_HOURS][-limit:]
+    except Exception as exc:  # a broken log must not stop a run
+        log(f"open notifications not readable: {exc}")
+        return ""
+    if not items:
+        return ""
+    lines = [
+        f"- id {n['id']}" + (f", topic {n['topic']}" if n["topic"] else "") + f", {n['age_hours']} h ago: "
+        + str(n["title"])[:120]
+        + (f" (closes itself when {' and '.join(n['resolve_when'])})" if n["resolve_when"] else " (no automatic check)")
+        for n in items
+    ]
+    return (
+        "## Open notifications on the phones\n" + "\n".join(lines) + "\nIf you see while doing your task that one "
+        "without an automatic check is settled, close it: `fortknox-notify --resolve <id> --note \"<short reason>\"`. "
+        "For news about the same problem reuse its topic, so the new notification replaces the old one."
+    )
+
+
 def build_job_prompt(
     job: dict[str, Any], reasons: list[str], now_ts: float, tz, weather_source: str | None = None
 ) -> str:
@@ -832,6 +855,9 @@ def build_job_prompt(
         parts.append("Pre-check: these plan inputs changed since the last AI run:\n" + "\n".join(f"- {r}" for r in reasons))
     if weather_source:
         parts.append(f"Forecast used by the pre-check: {weather_source}.")
+    still_open = open_notifications_text(now_ts)
+    if still_open:
+        parts.append(still_open)
     parts.append("## Job\n" + str(job.get("prompt") or "").strip())
     return "\n\n".join(parts)
 
@@ -859,11 +885,15 @@ def build_events_prompt(pending: list[dict[str, Any]], state: dict[str, Any], no
             "Alerts already handled in the last 24 h (do not notify again for the same thing unless it got worse "
             "or needs a new action):\n" + "\n".join(recent)
         )
+    still_open = open_notifications_text(now_ts)
+    if still_open:
+        parts.append(still_open)
     parts.append("## Events (JSON)\n" + events_json)
     return "\n\n".join(parts)
 
 
 MAX_SCRIPT_OUTPUT = 4000
+OPEN_NOTIFICATION_HOURS = 72
 
 
 def run_script_job(
@@ -1095,6 +1125,9 @@ def build_chat_prompt(data: dict[str, Any], recent_turns: list[dict[str, Any]], 
         )
         if "notification" in source:
             lines.append("(`decision_log.jsonl` may say why it was sent.)")
+    still_open = open_notifications_text(now_ts)
+    if still_open:
+        lines.append("\n" + still_open)
     lines.append("\n" + ONE_SHOT_RULES)
     return "\n".join(lines)
 

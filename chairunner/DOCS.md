@@ -118,6 +118,23 @@ Available commands inside the agent workspace (`/data/workspace`):
 - `ha-api fire-event <event_type> --json '{...}'` — guarded event fire
 - `ha-wait-event [--timeout 3600]` — block until debounced HA events arrive
 
+### Phone Notifications (`fortknox-notify`)
+
+```
+fortknox-notify --title "Bedroom CO2 2100 ppm" --body "Please air for 5-10 min." --room bedroom \
+  --topic co2_bedroom --resolve-when "sensor.bedroom_co2 < 1200" --resolve-for 5m
+```
+
+- `--topic` names the problem: a newer notification with the same topic replaces the older one on the phones.
+- `--resolve-when "<entity> <op> <value>"` (or `<entity>[<attribute>]`; `<`, `<=`, `>`, `>=`, `==`, `!=`; repeat it or
+  join with `and`: all must hold) says when it is settled. The bridge checks this once a minute without AI. After
+  `--resolve-for` (default 5 minutes) it removes the notification from the phones and marks it resolved in the chat.
+  Unavailable entities never count as settled. A condition that is wrong or already true does not stop the
+  notification; the output then has a `warning`.
+- `--info` is for messages with nothing to settle: no status icon.
+- `fortknox-notify --list` shows what is open, `--resolve <id|topic> --note "..."` closes it. In the app, "Done" does the same.
+- A phone that is asleep may remove the notification only some minutes later.
+
 ### Firing a Manual Event from Home Assistant
 
 ```yaml

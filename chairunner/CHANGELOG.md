@@ -4,6 +4,22 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0] - 2026-12-25
+
+### Added
+- **Notifications that go away when they are settled:** `fortknox-notify` takes `--topic`, `--resolve-when` (state
+  conditions such as `sensor.x < 1200`) and `--resolve-for`. The bridge checks the conditions every minute without AI,
+  removes a settled notification from all phones (silent push) and marks it resolved in the chat with the time and value.
+  A newer notification with the same topic replaces the older one. `--list` and `--resolve <id|topic>` close the rest,
+  `--info` is for messages with nothing to settle, and "Done" in the app closes one by hand.
+- The chat log, the sync pages and the Chat tab carry each notification's state (open, resolved, done, replaced).
+- AI runs are told which notifications are still open, so they close or replace them instead of repeating them.
+- `fortknox-notify` commands are listed under "What it changed or sent" in the Activity tab.
+
+### Notes
+- Silent pushes only go to app versions that register with `supports_clear`. An existing workspace `AGENTS.md` is not
+  overwritten; copy the new `fortknox-notify` lines from the documentation if you want the AI to use them.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added

@@ -19,6 +19,8 @@ from aiohttp import web
 import activity
 import chatlog
 import leases
+import notify
+import resolve
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,6 +30,7 @@ logger = logging.getLogger("chairunner.bridge")
 
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 LEASE_TICK_SECONDS = 20
+NOTIFICATION_TICK_SECONDS = 60
 GUEST_REPLY_DELAY = 0.4
 USERS_REFRESH_SECONDS = 600
 WS_USERS_ID_BASE = 1000
@@ -145,7 +148,9 @@ def is_entity_call_allowed(domain: str, body: Any, options: dict[str, Any]) -> b
     return all(e in allowed and e.split(".", 1)[0] == domain for e in ids)
 
 
-INTERNAL_BRIDGE_EVENTS = frozenset({"chairunner_chat_response", "chairunner_notify"})
+INTERNAL_BRIDGE_EVENTS = frozenset(
+    {"chairunner_chat_response", "chairunner_notify", "chairunner_notify_clear"}
+)
 
 
 def is_event_allowed(
@@ -214,6 +219,7 @@ class EventProcessor:
                 "name": str(data.get("name") or "Fort Knox Android").strip(),
                 "platform": str(data.get("platform") or "android").strip(),
                 "updated_at": ts,
+                "supports_clear": data.get("supports_clear") is True,
             }
         )
         self.push_devices_path.parent.mkdir(parents=True, exist_ok=True)
@@ -331,6 +337,8 @@ class HABridgeApp:
         self._session: aiohttp.ClientSession | None = None
         self._ws_task: asyncio.Task[None] | None = None
         self._lease_task: asyncio.Task[None] | None = None
+        self._notification_task: asyncio.Task[None] | None = None
+        self._settled_since: dict[str, float] = {}
         self._stopping = False
         self.leases = leases.LeaseStore(leases_path or Path(options_path).parent / "leases.json")
         self._lease_lock = asyncio.Lock()
@@ -368,10 +376,11 @@ class HABridgeApp:
         if self.ha_ws_url:
             self._ws_task = asyncio.create_task(self.ws_listener_loop())
         self._lease_task = asyncio.create_task(self.lease_loop())
+        self._notification_task = asyncio.create_task(self.notification_loop())
 
     async def on_cleanup(self, app: web.Application) -> None:
         self._stopping = True
-        for task in (self._ws_task, self._lease_task):
+        for task in (self._ws_task, self._lease_task, self._notification_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -739,6 +748,53 @@ class HABridgeApp:
         except aiohttp.ClientError:
             pass
 
+    async def notification_tick(self, now: float | None = None) -> list[str]:
+        """Close open notifications whose `resolve_when` conditions have held long enough. Returns their ids."""
+        now = time.monotonic() if now is None else now
+        tracked = [n for n in await asyncio.to_thread(chatlog.open_notifications) if n.get("resolve_when")]
+        entities = {c["entity"] for n in tracked for c in n["resolve_when"]}
+        states = {e: await self._get_state(e) for e in sorted(entities)}
+        settled = {}
+        for n in tracked:
+            if all(resolve.holds(c, states[c["entity"]]) for c in n["resolve_when"]):
+                settled[n["id"]] = self._settled_since.get(n["id"], now)
+        self._settled_since = settled
+        closed = []
+        for n in tracked:
+            since = settled.get(n["id"])
+            if since is None or now - since < float(n.get("resolve_minutes") or 0) * 60:
+                continue
+            note = resolve.note(n["resolve_when"], states)
+            await asyncio.to_thread(notify.close_notifications, [n["id"]], "resolved", note)
+            self._settled_since.pop(n["id"], None)
+            closed.append(n["id"])
+            logger.info("Notification resolved: %s (%s)", n.get("title"), note)
+            activity.record("bridge", "notification", f"Notification resolved: {n.get('title')} ({note})")
+        return closed
+
+    async def notification_loop(self) -> None:
+        while not self._stopping:
+            await asyncio.sleep(NOTIFICATION_TICK_SECONDS)
+            try:
+                await self.notification_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # never let the loop die
+                logger.warning("Notification check error: %s", exc)
+
+    async def mark_notification_done(self, event: dict[str, Any]) -> None:
+        """Somebody pressed "Done" in the app."""
+        wanted = str((event.get("data") or {}).get("notification_id") or "")
+        user_id = str((event.get("context") or {}).get("user_id") or "")
+        user = self.event_processor.users.get(user_id) or {}
+        if not wanted or not user.get("admin"):
+            return
+        try:
+            if any(n["id"] == wanted for n in await asyncio.to_thread(chatlog.open_notifications)):
+                await asyncio.to_thread(notify.close_notifications, [wanted], "done", str(user.get("name") or ""))
+        except Exception as exc:
+            logger.warning("Could not mark notification done: %s", exc)
+
     async def handle_leases(self, request: web.Request) -> web.Response:
         return web.json_response({"leases": self.leases.summary()})
 
@@ -882,6 +938,13 @@ class HABridgeApp:
                             "event_type": "chairunner_chat_history_request",
                         }
                     )
+                    await ws.send_json(
+                        {
+                            "id": 7,
+                            "type": "subscribe_events",
+                            "event_type": "chairunner_notification_done",
+                        }
+                    )
                     users_msg_id = WS_USERS_ID_BASE
                     await ws.send_json({"id": users_msg_id, "type": "config/auth/list"})
                     users_asked = time.monotonic()
@@ -909,8 +972,12 @@ class HABridgeApp:
                                 ev = payload.get("event") or {}
                                 if ev.get("event_type") == "state_changed":
                                     self.note_state_change(ev.get("data") or {})
-                                if ev.get("event_type") == "chairunner_chat_history_request":
-                                    task = asyncio.create_task(self.send_chat_history(ev))
+                                answer = {
+                                    "chairunner_chat_history_request": self.send_chat_history,
+                                    "chairunner_notification_done": self.mark_notification_done,
+                                }.get(str(ev.get("event_type")))
+                                if answer is not None:
+                                    task = asyncio.create_task(answer(ev))
                                     self._chat_tasks.add(task)
                                     task.add_done_callback(self._chat_tasks.discard)
                                     continue

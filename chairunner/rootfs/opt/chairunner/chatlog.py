@@ -5,7 +5,11 @@ and runner.py (the last few exchanges as AI context). Append-only JSON lines in 
 
   chat_history.jsonl        {ts, asked_iso, request_id, user_id, user, reply, status, room_context?, quote?}
   chat_guests.jsonl         same, for users without admin rights (guestchat.py)
-  chat_notifications.jsonl  {ts, iso, id, title, body, room_id?}
+  chat_notifications.jsonl  {ts, iso, id, title, body, room_id?, state?, topic?, resolve_when?, resolve_minutes?}
+                            and later {ts, id, state, state_iso, note?} lines that change the state of an earlier one
+
+A notification's state is "open", "resolved", "done" (by a person) or "replaced" (by a newer one on the same topic);
+purely informative and older ones have none.
 
 `user_id` is the Home Assistant user who sent the message, taken from the event's context (set by Home Assistant, not
 by the app). Each user sees their own exchanges; entries without a user (older versions) and notifications, which go to
@@ -80,12 +84,55 @@ def add_exchange(
 
 
 def add_notification(
-    *, notification_id: str, title: str, body: str, iso: str, room_id: str = "", log_dir: Path | None = None
+    *,
+    notification_id: str,
+    title: str,
+    body: str,
+    iso: str,
+    room_id: str = "",
+    state: str = "",
+    topic: str = "",
+    resolve_when: list[dict[str, Any]] | None = None,
+    resolve_minutes: float | None = None,
+    log_dir: Path | None = None,
 ) -> None:
-    entry = {"ts": time.time(), "iso": iso, "id": notification_id, "title": title, "body": body}
+    entry: dict[str, Any] = {"ts": time.time(), "iso": iso, "id": notification_id, "title": title, "body": body}
     if room_id:
         entry["room_id"] = room_id
+    if state:
+        entry["state"] = state
+    if topic:
+        entry["topic"] = topic
+    if resolve_when:
+        entry["resolve_when"] = resolve_when
+        entry["resolve_minutes"] = resolve_minutes
     _append((log_dir or LOG_DIR) / NOTIFICATIONS_NAME, entry)
+
+
+def set_notification_state(notification_id: str, state: str, note: str = "", log_dir: Path | None = None) -> str:
+    """Log a state change; it reaches every device through the normal sync. Returns its time."""
+    now = time.time()
+    entry = {"ts": now, "id": notification_id, "state": state, "state_iso": _iso(now)}
+    if note:
+        entry["note"] = note
+    _append((log_dir or LOG_DIR) / NOTIFICATIONS_NAME, entry)
+    return entry["state_iso"]
+
+
+def notifications(log_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Every notification once with its current state, oldest first. `ts` = last change, `sent_ts` = when sent."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for line in _read((log_dir or LOG_DIR) / NOTIFICATIONS_NAME):
+        key = str(line.get("id") or "")
+        if "body" in line or "title" in line:
+            by_id[key] = {**line, "sent_ts": line["ts"]}
+        elif key in by_id:
+            by_id[key].update({k: line[k] for k in ("ts", "state", "state_iso", "note") if k in line})
+    return list(by_id.values())
+
+
+def open_notifications(log_dir: Path | None = None) -> list[dict[str, Any]]:
+    return [n for n in notifications(log_dir) if n.get("state") == "open"]
 
 
 def _visible(entry: dict[str, Any], user_id: str | None) -> bool:
@@ -124,6 +171,9 @@ def _messages(entry: dict[str, Any]) -> list[dict[str, Any]]:
             "status": "ok",
             "notification_title": str(entry.get("title") or "Fort Knox"),
         }
+        for key, field in (("state", "notification_state"), ("state_iso", "notification_state_ts"), ("note", "notification_note")):
+            if entry.get(key):
+                msg[field] = str(entry[key])
         return [msg]
     rid = str(entry["request_id"])
     question: dict[str, Any] = {
@@ -147,11 +197,17 @@ def _messages(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return [question, answer]
 
 
-def _entries(user_id: str | None, log_dir: Path | None, guest: bool = False) -> list[dict[str, Any]]:
+def _entries(
+    user_id: str | None, log_dir: Path | None, guest: bool = False, by_sent: bool = False
+) -> list[dict[str, Any]]:
+    """`by_sent`: a notification whose state changed later keeps its place instead of moving to the change."""
     if guest:
         return sorted(guest_exchanges(user_id or "", log_dir), key=lambda e: float(e["ts"]))
     base = log_dir or LOG_DIR
-    entries = [e for e in _read(base / HISTORY_NAME) if _visible(e, user_id)] + _read(base / NOTIFICATIONS_NAME)
+    notes = notifications(log_dir)
+    if by_sent:
+        notes = [{**n, "ts": n["sent_ts"]} for n in notes]
+    entries = [e for e in _read(base / HISTORY_NAME) if _visible(e, user_id)] + notes
     return sorted(entries, key=lambda e: float(e["ts"]))
 
 
@@ -181,7 +237,7 @@ def page_before(
     user_id: str | None, before: float | None = None, limit: int = 100, log_dir: Path | None = None
 ) -> dict[str, Any]:
     """The newest `limit` entries logged before `before`, oldest first (Chat tab, scrolling back)."""
-    entries = [e for e in _entries(user_id, log_dir) if before is None or float(e["ts"]) < before]
+    entries = [e for e in _entries(user_id, log_dir, by_sent=True) if before is None or float(e["ts"]) < before]
     page = entries[-limit:]
     return {
         "items": [m for e in page for m in _messages(e)],

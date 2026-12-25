@@ -261,6 +261,15 @@ load();
 const chatById = new Map();
 let chatOldest = null, chatLoaded = false;
 
+function notificationState(m) {
+  const [icon, label] = {open: ["🟠", "Still open"], resolved: ["✅", "Resolved"], done: ["✅", "Done"],
+    replaced: ["↻", "Replaced by a newer message"]}[m.notification_state] || [];
+  if (!label) return "";
+  const at = m.notification_state_ts && m.notification_state !== "replaced"
+    ? " " + new Date(m.notification_state_ts).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
+  return `<div class="meta">${icon} ${label}${esc(at)}${m.notification_note ? " · " + esc(m.notification_note) : ""}</div>`;
+}
+
 function renderChat() {
   const q = $("#c-text").value.trim().toLowerCase();
   const msgs = [...chatById.values()].sort((a, b) => new Date(a.ts) - new Date(b.ts))
@@ -274,7 +283,8 @@ function renderChat() {
       ${m.quote ? `<div class="quote">${esc(m.quote)}</div>` : ""}
       ${m.notification_title ? `<div class="meta">Notification</div><div class="title">${esc(m.notification_title)}</div>` : ""}
       <div class="text">${esc(m.text)}</div>
-      <div class="meta">${esc(when.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}))}</div></div></div>`;
+      <div class="meta">${esc(when.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}))}</div>
+      ${notificationState(m)}</div></div>`;
   }
   $("#c-list").innerHTML = h || `<div class="empty">${q ? "No loaded message matches." : "No chat messages yet."}</div>`;
 }
@@ -282,15 +292,19 @@ function renderChat() {
 async function loadChat(older = false) {
   try {
     const page = await (await fetch("api/chat?limit=100" + (older && chatOldest ? `&before=${chatOldest}` : ""))).json();
-    const before = chatById.size, height = document.documentElement.scrollHeight;
+    const states = () => [...chatById.values()].map((m) => m.id + (m.notification_state || "")).join();
+    const before = states(), height = document.documentElement.scrollHeight;
+    const size = chatById.size;
     page.items.forEach((m) => chatById.set(m.id, m));
     if (older || !chatLoaded) {
       chatOldest = page.oldest ?? chatOldest;
       $("#c-more").style.display = page.more ? "block" : "none";
     }
-    if (chatById.size !== before || !chatLoaded) {
+    if (states() !== before || !chatLoaded) {
+      const grew = chatById.size !== size || !chatLoaded;
       renderChat();
-      if (older) window.scrollBy(0, document.documentElement.scrollHeight - height);
+      if (!grew) { /* only a status changed: stay where the reader is */ }
+      else if (older) window.scrollBy(0, document.documentElement.scrollHeight - height);
       else window.scrollTo(0, document.documentElement.scrollHeight);
     }
     chatLoaded = true;
