@@ -537,7 +537,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(result["severity"], "none")
 
     def test_watchdog_model_and_command_per_profile(self):
-        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", None), "gemini-4-hydrogen-low")
+        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", None), "gemini-helium-low")
         self.assertEqual(watchdog.resolve_watchdog_model("claude_code", "gemini-4-hydrogen-low"), "haiku")
         self.assertEqual(watchdog.resolve_watchdog_model("claude_code", "sonnet"), "sonnet")
         self.assertEqual(watchdog.resolve_watchdog_model("claude_code", ""), "haiku")
@@ -2227,8 +2227,8 @@ class TestMultiCliProfileSwitchingAndOpenCode(unittest.TestCase):
     def test_resolve_model_ignores_foreign_cli_names(self) -> None:
         opts_claude = {"model": "sonnet", "light_model": "haiku", "watchdog_model": "haiku"}
         self.assertEqual(runner.resolve_model("plan", "antigravity", opts_claude), "gemini-pro-orchestrator-neon")
-        self.assertEqual(runner.resolve_model("light", "antigravity", opts_claude), "gemini-4-hydrogen-low")
-        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", "haiku"), "gemini-4-hydrogen-low")
+        self.assertEqual(runner.resolve_model("light", "antigravity", opts_claude), "gemini-helium-low")
+        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", "haiku"), "gemini-helium-low")
 
         opts_agy = {"model": "gemini-pro-orchestrator-neon", "light_model": "gemini-4-hydrogen-low"}
         self.assertEqual(runner.resolve_model("plan", "claude_code", opts_agy), "sonnet")

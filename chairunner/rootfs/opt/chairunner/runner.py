@@ -720,7 +720,7 @@ def resolve_model(choice: str | None, profile: str, opts: dict[str, Any]) -> str
     else:
         defaults = {
             "plan": plan or "gemini-pro-orchestrator-neon",
-            "light": light or wd or "gemini-4-hydrogen-low",
+            "light": light or wd or "gemini-helium-low",
         }
     choice = (choice or "plan").strip()
     if choice in defaults:

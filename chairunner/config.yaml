@@ -34,7 +34,7 @@ options:
   watch_entities: []
   watchdog_interval_minutes: 0
   watchdog_full_check_minutes: 120
-  watchdog_model: "gemini-4-hydrogen-low"
+  watchdog_model: "gemini-helium-low"
   extra_env: []
   resume_on_restart: false
   guest_chat: false

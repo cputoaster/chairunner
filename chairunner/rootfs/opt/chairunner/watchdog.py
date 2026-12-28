@@ -315,7 +315,7 @@ def _resolve_opencode_bin() -> str:
     return shutil.which("opencode") or "/data/.opencode/bin/opencode"
 
 
-DEFAULT_MODELS = {"antigravity": "gemini-4-hydrogen-low", "claude_code": "haiku", "opencode": ""}
+DEFAULT_MODELS = {"antigravity": "gemini-helium-low", "claude_code": "haiku", "opencode": ""}
 CLAUDE_ALIASES = frozenset({"sonnet", "haiku", "opus", "default", "best"})
 
 
