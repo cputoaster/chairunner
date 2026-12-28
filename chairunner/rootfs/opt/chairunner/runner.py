@@ -682,19 +682,51 @@ def read_new_events(queue_path: Path, cursor_path: Path) -> list[dict[str, Any]]
 # ---------------------------------------------------------------- running the AI CLI
 
 
+CLAUDE_ALIASES = frozenset({"sonnet", "haiku", "opus", "default", "best"})
+
+
+def _model_fits_profile(model: str, profile: str) -> str:
+    """Drop model names belonging to another CLI so switching agent_profile works without retyping models."""
+    m = (model or "").strip()
+    if not m:
+        return ""
+    low = m.lower()
+    if profile == "claude_code":
+        if low.startswith("gemini-") or "/" in m:
+            return ""
+        return m
+    if profile == "antigravity":
+        if low in CLAUDE_ALIASES or "/" in m:
+            return ""
+        return m
+    if profile == "opencode":
+        return m if "/" in m else ""
+    return m
+
+
 def resolve_model(choice: str | None, profile: str, opts: dict[str, Any]) -> str | None:
     """'plan' -> options.model, 'light' -> options.light_model; anything else is taken as a model name."""
-    claude = profile == "claude_code"
-    plan = str(opts.get("model") or "").strip()
-    light = str(opts.get("light_model") or "").strip()
-    if claude:
-        plan = "" if plan.startswith("gemini-") else plan
-        light = "" if light.startswith("gemini-") else light
-        defaults = {"plan": plan or "sonnet", "light": light or "haiku"}
+    plan = _model_fits_profile(str(opts.get("model") or ""), profile)
+    light = _model_fits_profile(str(opts.get("light_model") or ""), profile)
+    wd = _model_fits_profile(str(opts.get("watchdog_model") or ""), profile)
+    if profile == "claude_code":
+        defaults: dict[str, str | None] = {"plan": plan or "sonnet", "light": light or "haiku"}
+    elif profile == "opencode":
+        local_url = str(opts.get("local_llm_base_url") or "").strip()
+        local_model = str(opts.get("local_llm_model") or "").strip()
+        local_default = f"local_llm/{local_model}" if (local_url and local_model) else None
+        plan_eff = plan or local_default
+        defaults = {"plan": plan_eff, "light": light or wd or plan_eff}
     else:
-        defaults = {"plan": plan or None, "light": light or str(opts.get("watchdog_model") or "").strip() or None}
+        defaults = {
+            "plan": plan or "gemini-pro-orchestrator-neon",
+            "light": light or wd or "gemini-4-hydrogen-low",
+        }
     choice = (choice or "plan").strip()
-    return defaults.get(choice, choice) if choice in defaults else choice
+    if choice in defaults:
+        return defaults[choice]
+    fitted = _model_fits_profile(choice, profile)
+    return fitted or defaults["plan"]
 
 
 # One-shot runs cannot answer "ask" prompts, so they must not inherit the interactive session's user settings
@@ -718,6 +750,20 @@ def build_agent_command(profile: str, prompt: str, model: str | None, timeout_s:
     elif profile == "antigravity":
         cmd = [shutil.which("agy") or "/data/.local/bin/agy", "-p", prompt, "--output-format", "json"]
         cmd += ["--print-timeout", f"{timeout_s}s"]
+    elif profile == "opencode":
+        cmd = [
+            shutil.which("opencode") or "/data/.opencode/bin/opencode",
+            "run",
+            "--format",
+            "json",
+            "--archived",
+            "--auto",
+            "--standalone",
+        ]
+        if model:
+            cmd += ["--model", model]
+        cmd.append(prompt)
+        return cmd
     else:
         return None
     if model:
@@ -736,18 +782,94 @@ def parse_envelope(stdout: str) -> dict[str, Any]:
 MAX_STEP_CHARS = 6000
 
 
+OPENCODE_EVENT_TYPES = frozenset({"step_start", "step_finish", "text", "tool_use", "reasoning", "error"})
+
+
 def parse_stream(stdout: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Claude stream-json -> (final result envelope, simplified transcript). Plain JSON (agy) -> (envelope, [])."""
+    """Parse Claude stream-json, OpenCode --format json NDJSON, or plain single JSON (agy)."""
     lines = [l for l in stdout.splitlines() if l.strip().startswith("{")]
     if len(lines) <= 1:
         return parse_envelope(stdout), []
-    envelope: dict[str, Any] = {}
-    steps: list[dict[str, Any]] = []
+    parsed_msgs: list[dict[str, Any]] = []
     for raw in lines:
         try:
             msg = json.loads(raw)
+            if isinstance(msg, dict):
+                parsed_msgs.append(msg)
         except ValueError:
             continue
+    if not parsed_msgs:
+        return {}, []
+
+    # OpenCode --format json NDJSON stream (events carry top-level `part` / `sessionID`)
+    if any(m.get("type") in OPENCODE_EVENT_TYPES and ("part" in m or "sessionID" in m or m.get("type") == "error") for m in parsed_msgs):
+        steps: list[dict[str, Any]] = []
+        text_parts: list[str] = []
+        num_turns = 0
+        total_cost = 0.0
+        has_cost = False
+        is_error = False
+        session_id = ""
+        error_text = ""
+        for msg in parsed_msgs:
+            if not session_id and msg.get("sessionID"):
+                session_id = str(msg["sessionID"])
+            mtype = msg.get("type")
+            part = msg.get("part") if isinstance(msg.get("part"), dict) else {}
+            if mtype == "text":
+                t = str(part.get("text") or "")
+                if t:
+                    text_parts.append(t)
+                    steps.append({"type": "text", "text": t[:MAX_STEP_CHARS]})
+            elif mtype == "reasoning":
+                t = str(part.get("text") or "")
+                if t:
+                    steps.append({"type": "thinking", "text": t[:MAX_STEP_CHARS]})
+            elif mtype == "tool_use":
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                call_id = str(part.get("id") or part.get("callID") or part.get("partID") or "")
+                tool_name = str(part.get("tool") or "tool")
+                tool_input = state.get("input") if isinstance(state.get("input"), dict) else {}
+                steps.append({"type": "tool_use", "id": call_id, "name": tool_name, "input": tool_input})
+                output = state.get("output")
+                status = str(state.get("status") or "")
+                if output is not None or status in ("completed", "error"):
+                    err_val = state.get("error") if status == "error" else ""
+                    text_out = str(output if output is not None else err_val or "")
+                    steps.append({
+                        "type": "tool_result",
+                        "id": call_id,
+                        "is_error": status == "error",
+                        "text": text_out[:MAX_STEP_CHARS],
+                    })
+            elif mtype == "step_finish":
+                num_turns += 1
+                c = part.get("cost")
+                if isinstance(c, (int, float)):
+                    total_cost += float(c)
+                    has_cost = True
+            elif mtype == "error":
+                is_error = True
+                err_obj = msg.get("error")
+                if isinstance(err_obj, dict):
+                    error_text = str((err_obj.get("data") or {}).get("message") or err_obj.get("message") or err_obj.get("name") or "")
+                else:
+                    error_text = str(err_obj or "")
+        result_text = "\n".join(text_parts).strip() or error_text
+        envelope: dict[str, Any] = {
+            "result": result_text,
+            "is_error": is_error,
+            "num_turns": num_turns,
+        }
+        if has_cost:
+            envelope["total_cost_usd"] = round(total_cost, 6)
+        if session_id:
+            envelope["session_id"] = session_id
+        return envelope, steps
+
+    envelope = {}
+    steps = []
+    for msg in parsed_msgs:
         mtype = msg.get("type")
         if mtype == "result":
             envelope = msg
@@ -1349,10 +1471,11 @@ class Runner:
         answered = [e for e in earlier if e.get("status") == "ok"]
         cost, status = None, "ok"
         started = time.time()
+        guest_backend = guestchat.resolve_guest_backend(profile)
         if not opts.get("guest_chat"):
             reply, status = "The chat is not switched on for your account. Ask an administrator of the house.", "error"
-        elif profile != "claude_code":
-            reply, status = "The chat for your account needs ChaiRunner's Claude Code profile.", "error"
+        elif guest_backend is None:
+            reply, status = "The chat for your account needs Claude Code or OpenCode installed for tool-free guest chat.", "error"
         elif guestchat.used_today(answered, now_ts, tz) >= limit:
             reply, status = f"That was your {limit} messages for today. You can chat again tomorrow.", "error"
         elif self.dry_run:
@@ -1364,8 +1487,14 @@ class Runner:
                 log(f"guest chat: no house data ({exc})")
                 facts = ""
             prompt = guestchat.build_prompt(text, quote, answered[-6:], facts, _local_str(now_ts, tz))
-            claude = shutil.which("claude") or "/data/.local/bin/claude"
-            ok, reply, env = guestchat.ask(claude, prompt, resolve_model("light", profile, opts), parse_stream)
+            guest_profile, guest_bin = guest_backend
+            ok, reply, env = guestchat.ask(
+                guest_bin,
+                prompt,
+                resolve_model("light", guest_profile, opts),
+                parse_stream,
+                profile=guest_profile,
+            )
             cost = env.get("total_cost_usd")
             if not ok:
                 reply, status = "I couldn't answer that just now. Please try again later.", "error"

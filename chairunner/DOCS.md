@@ -54,7 +54,7 @@ For things that must not stay changed if the agent stops (a valve, a thermostat,
 ## Chat for Users Without Admin Rights
 
 Home Assistant lets only administrators fire events, so the app's normal chat works for administrators only. With
-`guest_chat: true` (Claude Code profile) other users can chat too, through two scripts that run with the caller's
+`guest_chat: true` (Claude Code or OpenCode sandbox; falls back to an installed Claude Code / OpenCode CLI under Antigravity) other users can chat too, through two scripts that run with the caller's
 identity. The bridge asks Home Assistant who is an administrator; everybody else, and anybody it doesn't know, gets the
 guest chat:
 
@@ -196,7 +196,7 @@ A single long-lived agent session re-reads its whole conversation on every wake-
 
 ### Stateless Anomaly Watchdog (`watchdog_interval_minutes`)
 
-When `watchdog_interval_minutes > 0` (with `agent_profile: antigravity` or `claude_code`), ChaiRunner polls Home Assistant states every N minutes against a compact, high-signal snapshot (with 10-minute and 30-minute numeric deltas).
+When `watchdog_interval_minutes > 0` (with `agent_profile: antigravity`, `claude_code`, or `opencode`), ChaiRunner polls Home Assistant states every N minutes against a compact, high-signal snapshot (with 10-minute and 30-minute numeric deltas).
 
 - **Zero-token Python pre-gate:** Quiet cycles with no cover/lock/valve state transitions, unexpected room temperature changes, climate overshoots, active safety alerts, or newly unavailable entities skip the LLM call (`0` tokens), falling back to a full AI sweep every `watchdog_full_check_minutes` (default `120`; set to `0` for trigger-only sweeps).
   - Room temperatures are judged against the room's mode: falling while heating or idle, or rising while cooling, triggers at `temp_drop_10m`/`temp_drop_30m` (0.4/0.8 °C); change in the direction the room is being driven (rising while heating or idle, falling while cooling) only beyond `temp_with_mode_10m`/`temp_with_mode_30m` (0.6/1.2 °C). Cooling is detected from `hvac_action` or `cooling_mode_entities` (e.g. a heat-pump cooling flag) together with the room's valve.

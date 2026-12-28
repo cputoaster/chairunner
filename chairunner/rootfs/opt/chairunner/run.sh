@@ -227,15 +227,16 @@ if [ -f "$OPTIONS_FILE" ]; then
     done < <(jq -r '.extra_env[]? // empty' "$OPTIONS_FILE")
 fi
 
-# 7b. Optional stateless anomaly watchdog (Antigravity or Claude Code profile)
+# 7b. Optional stateless anomaly watchdog (Antigravity, Claude Code, or OpenCode profile)
 if [ "${WATCHDOG_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
     case "$AGENT_PROFILE" in
         antigravity) WATCHDOG_CLI=agy ;;
         claude_code) WATCHDOG_CLI=claude ;;
+        opencode) WATCHDOG_CLI=opencode ;;
         *) WATCHDOG_CLI="" ;;
     esac
     if [ -z "$WATCHDOG_CLI" ]; then
-        echo "[chairunner] watchdog needs agent_profile antigravity or claude_code; skipping watchdog." >&2
+        echo "[chairunner] watchdog needs agent_profile antigravity, claude_code, or opencode; skipping watchdog." >&2
     elif command -v "$WATCHDOG_CLI" >/dev/null 2>&1; then
         /opt/chairunner/watchdog.py &
     else
@@ -246,11 +247,11 @@ fi
 # 7c. Job runner (runner_mode: jobs): a fresh one-shot AI session per scheduled job / event batch
 if [ "$RUNNER_MODE" = "jobs" ]; then
     case "$AGENT_PROFILE" in
-        antigravity|claude_code)
+        antigravity|claude_code|opencode)
             /opt/chairunner/runner.py &
             ;;
         *)
-            echo "[chairunner] runner_mode=jobs needs agent_profile antigravity or claude_code; runner not started." >&2
+            echo "[chairunner] runner_mode=jobs needs agent_profile antigravity, claude_code, or opencode; runner not started." >&2
             ;;
     esac
 fi

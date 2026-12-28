@@ -15,6 +15,7 @@ from collections import deque
 import copy
 
 import activity
+import opencode_config
 from datetime import datetime, timezone
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -309,18 +311,36 @@ def _resolve_claude_bin() -> str:
     return shutil.which("claude") or "/data/.local/bin/claude"
 
 
-DEFAULT_MODELS = {"antigravity": "gemini-4-hydrogen-low", "claude_code": "haiku"}
+def _resolve_opencode_bin() -> str:
+    return shutil.which("opencode") or "/data/.opencode/bin/opencode"
 
 
-def resolve_watchdog_model(profile: str, configured: str | None) -> str:
-    """Pick the watchdog model; a Gemini name left over from Antigravity falls back to the profile default."""
+DEFAULT_MODELS = {"antigravity": "gemini-4-hydrogen-low", "claude_code": "haiku", "opencode": ""}
+CLAUDE_ALIASES = frozenset({"sonnet", "haiku", "opus", "default", "best"})
+
+
+def resolve_watchdog_model(profile: str, configured: str | None, opts: dict[str, Any] | None = None) -> str:
+    """Pick the watchdog model; foreign model names from another CLI fall back to the profile default."""
     default = DEFAULT_MODELS.get(profile, DEFAULT_MODELS["antigravity"])
     model = (configured or "").strip()
-    if not model:
+    low = model.lower()
+    if profile == "claude_code":
+        if not model or low.startswith("gemini-") or "/" in model:
+            return default
+        return model
+    if profile == "antigravity":
+        if not model or low in CLAUDE_ALIASES or "/" in model:
+            return default
+        return model
+    if profile == "opencode":
+        if "/" in model:
+            return model
+        local_url = str((opts or {}).get("local_llm_base_url") or "").strip()
+        local_model = str((opts or {}).get("local_llm_model") or "").strip()
+        if local_url and local_model:
+            return f"local_llm/{local_model}"
         return default
-    if profile == "claude_code" and model.startswith("gemini-"):
-        return default
-    return model
+    return model or default
 
 
 def build_cli_command(profile: str, prompt: str, model: str, schema_str: str) -> list[str]:
@@ -345,6 +365,24 @@ def build_cli_command(profile: str, prompt: str, model: str, schema_str: str) ->
             "--setting-sources",
             "project,local",
         ]
+    if profile == "opencode":
+        full_prompt = (
+            f"{prompt}\n\n"
+            "Return ONLY a single raw JSON object matching this schema (no markdown fences, no commentary):\n"
+            f"{schema_str}"
+        )
+        cmd = [
+            _resolve_opencode_bin(),
+            "run",
+            "--format",
+            "json",
+            "--archived",
+            "--standalone",
+        ]
+        if model:
+            cmd += ["--model", model]
+        cmd.append(full_prompt)
+        return cmd
     return [
         _resolve_agy_bin(),
         "-p",
@@ -897,15 +935,57 @@ def build_prompt(
     )
 
 
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, re.DOTALL | re.IGNORECASE)
+    candidates = [stripped]
+    if fenced:
+        candidates.insert(0, fenced.group(1))
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(stripped[first_brace : last_brace + 1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and "anomaly" in obj:
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 def parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Parse the JSON envelope of `agy -p` or `claude -p` (both carry structured_output)."""
+    """Parse JSON envelope from `agy -p`, `claude -p`, or NDJSON from `opencode run --format json`."""
     raw = raw_stdout.strip()
     if not raw:
         return None, None
+    lines = [l for l in raw.splitlines() if l.strip().startswith("{")]
+    if len(lines) > 1:
+        text_parts: list[str] = []
+        session_id: str | None = None
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if not session_id and ev.get("sessionID"):
+                session_id = str(ev["sessionID"])
+            if ev.get("type") == "text" and isinstance(ev.get("part"), dict):
+                txt = ev["part"].get("text")
+                if isinstance(txt, str) and txt:
+                    text_parts.append(txt)
+        if text_parts:
+            parsed = _extract_json_object("\n".join(text_parts))
+            return parsed, session_id
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError:
-        return None, None
+        return _extract_json_object(raw), None
 
     if not isinstance(envelope, dict):
         return None, None
@@ -917,12 +997,9 @@ def parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any] | None, str | None
 
     response_text = envelope.get("response") or envelope.get("result")
     if isinstance(response_text, str) and response_text.strip():
-        try:
-            parsed = json.loads(response_text)
-            if isinstance(parsed, dict):
-                return parsed, conv_id
-        except json.JSONDecodeError:
-            pass
+        parsed = _extract_json_object(response_text)
+        if parsed is not None:
+            return parsed, conv_id
 
     if "anomaly" in envelope:
         return envelope, conv_id
@@ -1083,21 +1160,44 @@ def run_once(
         previous_note = f"({set_at}) {recheck['note']}"
     prompt = build_prompt(compact, rules_text, pre_gate_reasons=reasons, previous_note=previous_note)
     schema_str = json.dumps(WATCHDOG_JSON_SCHEMA, separators=(",", ":"))
-    # Claude Code would load CLAUDE.md (= AGENTS.md) from the workspace into every check; keep it out
+    # Claude Code would load CLAUDE.md (= AGENTS.md) from the workspace into every check; keep it out.
+    # OpenCode also runs in a fresh empty temp dir with a tool-disabled OPENCODE_CONFIG.
     if profile == "claude_code":
         cwd = str(WATCHDOG_CWD)
         WATCHDOG_CWD.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            build_cli_command(profile, prompt, model, schema_str),
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            timeout=110,
+            check=False,
+        )
+    elif profile == "opencode":
+        with tempfile.TemporaryDirectory(prefix="watchdog-opencode-") as oc_cwd:
+            notools_path = Path(oc_cwd) / "opencode.json"
+            opencode_config.write_notools_config(notools_path)
+            oc_env = dict(os.environ, OPENCODE_CONFIG=str(notools_path))
+            proc = subprocess.run(
+                build_cli_command(profile, prompt, model, schema_str),
+                capture_output=True,
+                text=True,
+                cwd=oc_cwd,
+                env=oc_env,
+                stdin=subprocess.DEVNULL,
+                timeout=110,
+                check=False,
+            )
     else:
         cwd = str(WORKSPACE_DIR) if WORKSPACE_DIR.exists() else None
-
-    proc = subprocess.run(
-        build_cli_command(profile, prompt, model, schema_str),
-        capture_output=True,
-        text=True,
-        cwd=cwd,
-        timeout=110,
-        check=False,
-    )
+        proc = subprocess.run(
+            build_cli_command(profile, prompt, model, schema_str),
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            timeout=110,
+            check=False,
+        )
 
     result, conv_id = parse_agy_output(proc.stdout)
     try:
@@ -1105,8 +1205,26 @@ def run_once(
     except ValueError:
         envelope = {}
     envelope = envelope if isinstance(envelope, dict) else {}
-    if profile == "claude_code":
-        conv_id = None  # --no-session-persistence: nothing to clean up
+    cost_usd = envelope.get("total_cost_usd")
+    if profile == "opencode" and cost_usd is None:
+        oc_cost = 0.0
+        has_oc_cost = False
+        for line in (proc.stdout or "").splitlines():
+            if not line.strip().startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "step_finish" and isinstance(ev.get("part"), dict):
+                c = ev["part"].get("cost")
+                if isinstance(c, (int, float)):
+                    oc_cost += float(c)
+                    has_oc_cost = True
+        if has_oc_cost:
+            cost_usd = round(oc_cost, 6)
+    if profile in ("claude_code", "opencode"):
+        conv_id = None  # --no-session-persistence / --archived: nothing to clean up
     else:
         cleanup_conversation(conv_id)
 
@@ -1114,7 +1232,7 @@ def run_once(
         # The AI never saw these triggers: re-arm the one-shot ones so the next cycle tries again
         if gate_state is not None:
             gate_state["latches"] = latches_before
-        cli = "claude" if profile == "claude_code" else "agy"
+        cli = {"claude_code": "claude", "opencode": "opencode"}.get(profile, "agy")
         raise RuntimeError(
             f"{cli} watchdog failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
         )
@@ -1151,7 +1269,7 @@ def run_once(
         "escalated": escalate,
         "dry_run": dry_run,
         "conversation_cleaned": conv_id,
-        "cost_usd": envelope.get("total_cost_usd"),
+        "cost_usd": cost_usd,
         "duration_s": round(float(envelope.get("duration_ms") or 0) / 1000, 1) or None,
         "entity_count": snapshot["entity_count"],
         "snapshot_bytes": snap_bytes,
@@ -1255,7 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         full_check_minutes = DEFAULT_FULL_CHECK_MINUTES
     profile = str(opts.get("agent_profile") or "antigravity").strip()
-    model = args.model or resolve_watchdog_model(profile, opts.get("watchdog_model"))
+    model = args.model or resolve_watchdog_model(profile, opts.get("watchdog_model"), opts)
 
     history: deque[tuple[float, dict[str, float]]] = deque(maxlen=MAX_RING_ENTRIES)
     last_seen: dict[str, float] = {}

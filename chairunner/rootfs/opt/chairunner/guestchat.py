@@ -12,11 +12,15 @@ The normal chat AI can run commands and edit its workspace, so guests get a sepa
 from __future__ import annotations
 
 import fnmatch
+import os
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+
+import opencode_config
 
 GUEST_TIMEOUT_S = 120
 MAX_TEXT_CHARS = 1000
@@ -69,12 +73,44 @@ def build_prompt(text: str, quote: str, recent: list[dict[str, Any]], data: str,
     return neutralize("\n\n".join(parts))
 
 
+def _existing_bin(name: str, fallback: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    return fallback if Path(fallback).is_file() else None
+
+
+def resolve_guest_backend(profile: str) -> tuple[str, str] | None:
+    """Pick a tool-free guest chat CLI: native for claude_code/opencode, fallback sandbox for antigravity."""
+    p = (profile or "").strip()
+    if p == "claude_code":
+        return ("claude_code", shutil.which("claude") or "/data/.local/bin/claude")
+    if p == "opencode":
+        return ("opencode", shutil.which("opencode") or "/data/.opencode/bin/opencode")
+    if p == "antigravity":
+        claude_bin = _existing_bin("claude", "/data/.local/bin/claude")
+        if claude_bin:
+            return ("claude_code", claude_bin)
+        opencode_bin = _existing_bin("opencode", "/data/.opencode/bin/opencode")
+        if opencode_bin:
+            return ("opencode", opencode_bin)
+    return None
+
+
 def build_command(claude_bin: str, prompt: str, model: str | None) -> list[str]:
     cmd = [claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose", "--tools", ""]
     cmd += ["--strict-mcp-config", "--setting-sources", "", "--safe-mode", "--no-session-persistence"]
     cmd += ["--system-prompt", SYSTEM_PROMPT]
     if model:
         cmd += ["--model", model]
+    return cmd
+
+
+def build_opencode_command(opencode_bin: str, prompt: str, model: str | None) -> list[str]:
+    cmd = [opencode_bin, "run", "--format", "json", "--archived", "--standalone"]
+    if model:
+        cmd += ["--model", model]
+    cmd.append(f"{SYSTEM_PROMPT}\n\n{prompt}")
     return cmd
 
 
@@ -89,19 +125,27 @@ def ask(
     model: str | None,
     parse_stream: Callable[[str], tuple[dict[str, Any], list[dict[str, Any]]]],
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    profile: str = "claude_code",
 ) -> tuple[bool, str, dict[str, Any]]:
-    """(ok, reply, result envelope). Runs in an empty directory so no CLAUDE.md or project file is picked up."""
+    """(ok, reply, result envelope). Runs in an empty directory so no CLAUDE.md/AGENTS.md or project file is picked up."""
     with tempfile.TemporaryDirectory(prefix="guestchat-") as cwd:
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "cwd": str(Path(cwd)),
+            "stdin": subprocess.DEVNULL,
+            "timeout": GUEST_TIMEOUT_S,
+            "check": False,
+        }
+        if profile == "opencode":
+            notools_path = Path(cwd) / "opencode.json"
+            opencode_config.write_notools_config(notools_path)
+            run_kwargs["env"] = dict(os.environ, OPENCODE_CONFIG=str(notools_path))
+            cmd = build_opencode_command(claude_bin, prompt, model)
+        else:
+            cmd = build_command(claude_bin, prompt, model)
         try:
-            proc = runner(
-                build_command(claude_bin, prompt, model),
-                capture_output=True,
-                text=True,
-                cwd=str(Path(cwd)),
-                stdin=subprocess.DEVNULL,
-                timeout=GUEST_TIMEOUT_S,
-                check=False,
-            )
+            proc = runner(cmd, **run_kwargs)
         except subprocess.TimeoutExpired:
             return False, "", {}
     env, steps = parse_stream(proc.stdout or "")

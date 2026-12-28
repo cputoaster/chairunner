@@ -50,7 +50,7 @@ while true; do
         done
 
         ARGS=(--remote-control)
-        if [ -n "$MODEL" ]; then
+        if [ -n "$MODEL" ] && [[ "$MODEL" != */* ]] && [[ ! "$MODEL" =~ ^(sonnet|haiku|opus|default|best)$ ]]; then
             ARGS+=(--model "$MODEL")
         fi
         if [ "$RESUME" = "true" ]; then
@@ -88,7 +88,7 @@ while true; do
         done
 
         ARGS=(--remote-control chairunner)
-        if [ -n "$MODEL" ] && [[ "$MODEL" != gemini-* ]]; then
+        if [ -n "$MODEL" ] && [[ "$MODEL" != gemini-* ]] && [[ "$MODEL" != */* ]]; then
             ARGS+=(--model "$MODEL")
         fi
         if [ "$RESUME" = "true" ]; then

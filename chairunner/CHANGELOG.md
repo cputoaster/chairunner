@@ -4,6 +4,18 @@ All notable changes to **ChaiRunner** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] - 2026-12-28
+
+### Added
+- **Seamless switching between `claude_code`, `antigravity`, and `opencode`:**
+  - OpenCode now supports scheduled jobs, events, admin chat (with full Activity transcripts parsed from `opencode run --format json`), the anomaly watchdog, and tool-free guest chat (`tools: {"*": false}`, `permission: {"*": "deny"}`, MCP stripped, isolated empty directory).
+  - Guest chat stays available when switching to `antigravity` by automatically falling back to an installed `claude` or `opencode` tool-free sandbox.
+- **Profile-safe model fallback:** `runner.py`, `watchdog.py`, and `start-agent.sh` automatically ignore leftover model names belonging to another CLI (e.g., `sonnet`/`haiku` on `antigravity`, `gemini-*` on `claude_code`, non-`provider/model` names on `opencode`), so changing `agent_profile` alone works without clearing model options.
+
+### Verified
+- All 91 unit tests + shell syntax checks pass.
+- End-to-end verified live with `opencode v2.5.1` against a local Kapitsa server (`flint:4bit`): `runner.run_agent` (tool execution), `watchdog.run_once` (structured JSON anomaly detection), and `guestchat.ask` (tool-disabled sandbox).
+
 ## [0.10.0] - 2026-12-25
 
 ### Added

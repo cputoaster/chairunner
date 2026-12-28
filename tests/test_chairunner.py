@@ -17,6 +17,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "chairunner" / "rootfs" / "opt" / "chairunner"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import guestchat  # noqa: E402
 import ha_bridge  # noqa: E402
 import resolve  # noqa: E402
 import opencode_config  # noqa: E402
@@ -1819,8 +1820,16 @@ class TestGuestChat(unittest.TestCase):
         ask.assert_not_called()
         entry, _ = self._chat(opts, now=now + 2 * 86400)
         self.assertEqual(entry["status"], "ok")
-        for bad in ({"agent_profile": "claude_code"}, {"agent_profile": "antigravity", "guest_chat": True}):
+        for bad in ({"agent_profile": "claude_code"}, {"agent_profile": "custom", "guest_chat": True}):
             entry, ask = self._chat(bad)
+            self.assertEqual(entry["status"], "error")
+            ask.assert_not_called()
+        with unittest.mock.patch.object(guestchat, "_existing_bin", return_value="/usr/bin/claude"):
+            entry, ask = self._chat({"agent_profile": "antigravity", "guest_chat": True})
+            self.assertEqual(entry["status"], "ok")
+            ask.assert_called_once()
+        with unittest.mock.patch.object(guestchat, "_existing_bin", return_value=None):
+            entry, ask = self._chat({"agent_profile": "antigravity", "guest_chat": True})
             self.assertEqual(entry["status"], "error")
             ask.assert_not_called()
 
@@ -2212,3 +2221,169 @@ class TestLeasedWrites(AioHTTPTestCase):
         n = len(self.calls)
         await self.bridge.lease_tick(now=time.time() + 3600)
         self.assertEqual(len(self.calls), n)
+
+
+class TestMultiCliProfileSwitchingAndOpenCode(unittest.TestCase):
+    def test_resolve_model_ignores_foreign_cli_names(self) -> None:
+        opts_claude = {"model": "sonnet", "light_model": "haiku", "watchdog_model": "haiku"}
+        self.assertEqual(runner.resolve_model("plan", "antigravity", opts_claude), "gemini-pro-orchestrator-neon")
+        self.assertEqual(runner.resolve_model("light", "antigravity", opts_claude), "gemini-4-hydrogen-low")
+        self.assertEqual(watchdog.resolve_watchdog_model("antigravity", "haiku"), "gemini-4-hydrogen-low")
+
+        opts_agy = {"model": "gemini-pro-orchestrator-neon", "light_model": "gemini-4-hydrogen-low"}
+        self.assertEqual(runner.resolve_model("plan", "claude_code", opts_agy), "sonnet")
+        self.assertEqual(runner.resolve_model("light", "claude_code", opts_agy), "haiku")
+        self.assertEqual(watchdog.resolve_watchdog_model("claude_code", "gemini-4-hydrogen-low"), "haiku")
+
+        opts_oc_local = {
+            "model": "sonnet",
+            "light_model": "haiku",
+            "local_llm_base_url": "http://127.0.0.1:18080/v1",
+            "local_llm_model": "flint",
+        }
+        self.assertEqual(runner.resolve_model("plan", "opencode", opts_oc_local), "local_llm/flint")
+        self.assertEqual(runner.resolve_model("light", "opencode", opts_oc_local), "local_llm/flint")
+        self.assertEqual(watchdog.resolve_watchdog_model("opencode", "haiku", opts_oc_local), "local_llm/flint")
+
+        opts_oc_explicit = {"model": "google/gemini-2.5-pro", "light_model": "google/gemini-2.5-flash"}
+        self.assertEqual(runner.resolve_model("plan", "opencode", opts_oc_explicit), "google/gemini-2.5-pro")
+        self.assertEqual(runner.resolve_model("light", "opencode", opts_oc_explicit), "google/gemini-2.5-flash")
+        self.assertEqual(runner.resolve_model("plan", "antigravity", opts_oc_explicit), "gemini-pro-orchestrator-neon")
+        self.assertEqual(runner.resolve_model("plan", "claude_code", opts_oc_explicit), "sonnet")
+
+    def test_opencode_command_and_stream_parsing(self) -> None:
+        cmd = runner.build_agent_command("opencode", "check house", "local_llm/flint", 120)
+        self.assertIsNotNone(cmd)
+        assert cmd is not None
+        self.assertEqual(cmd[1:6], ["run", "--format", "json", "--archived", "--auto"])
+        self.assertIn("--standalone", cmd)
+        self.assertIn("--model", cmd)
+        self.assertIn("local_llm/flint", cmd)
+        self.assertEqual(cmd[-1], "check house")
+
+        ndjson = "\n".join([
+            json.dumps({"type": "step_start", "sessionID": "ses_abc", "part": {"type": "step-start"}}),
+            json.dumps({"type": "reasoning", "sessionID": "ses_abc", "part": {"type": "reasoning", "text": "Checking valve"}}),
+            json.dumps({
+                "type": "tool_use",
+                "sessionID": "ses_abc",
+                "part": {
+                    "type": "tool",
+                    "id": "call_1",
+                    "tool": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "ha-api call-service light turn_off --json '{}'"},
+                        "output": "ok",
+                    },
+                },
+            }),
+            json.dumps({"type": "step_finish", "sessionID": "ses_abc", "part": {"type": "step-finish", "cost": 0.002}}),
+            json.dumps({"type": "text", "sessionID": "ses_abc", "part": {"type": "text", "text": "Done switching off."}}),
+            json.dumps({"type": "step_finish", "sessionID": "ses_abc", "part": {"type": "step-finish", "cost": 0.003}}),
+        ])
+        env, steps = runner.parse_stream(ndjson)
+        self.assertFalse(env["is_error"])
+        self.assertEqual(env["result"], "Done switching off.")
+        self.assertEqual(env["num_turns"], 2)
+        self.assertAlmostEqual(env["total_cost_usd"], 0.005, places=6)
+        self.assertEqual(env["session_id"], "ses_abc")
+        actions = runner.extract_actions(steps)
+        self.assertEqual(len(actions), 1)
+        self.assertIn("ha-api call-service", actions[0]["command"])
+        self.assertFalse(actions[0]["error"])
+
+    def test_watchdog_opencode_output_parsing(self) -> None:
+        cmd = watchdog.build_cli_command("opencode", "Check temp", "local_llm/flint", '{"type":"object"}')
+        self.assertIn("run", cmd)
+        self.assertIn("--format", cmd)
+        self.assertIn("json", cmd)
+        self.assertNotIn("--auto", cmd)
+        self.assertIn("local_llm/flint", cmd)
+
+        fenced_ndjson = "\n".join([
+            json.dumps({"type": "step_start", "sessionID": "ses_wd", "part": {"type": "step-start"}}),
+            json.dumps({
+                "type": "text",
+                "sessionID": "ses_wd",
+                "part": {"type": "text", "text": "```json\n{\"anomaly\": true, \"severity\": \"warning\", \"title\": \"Office cooling\"}\n```"},
+            }),
+            json.dumps({"type": "step_finish", "sessionID": "ses_wd", "part": {"type": "step-finish", "cost": 0}}),
+        ])
+        parsed, sid = watchdog.parse_agy_output(fenced_ndjson)
+        self.assertEqual(sid, "ses_wd")
+        assert parsed is not None
+        self.assertTrue(parsed["anomaly"])
+        self.assertEqual(parsed["severity"], "warning")
+
+    def test_guestchat_opencode_sandbox_and_fallback(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_runner(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["cwd"] = kwargs["cwd"]
+            cfg_path = kwargs["env"]["OPENCODE_CONFIG"]
+            captured["cfg"] = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            stdout = "\n".join([
+                json.dumps({"type": "step_start", "sessionID": "ses_g", "part": {"type": "step-start"}}),
+                json.dumps({"type": "text", "sessionID": "ses_g", "part": {"type": "text", "text": "Living room is 21.5 C."}}),
+                json.dumps({"type": "step_finish", "sessionID": "ses_g", "part": {"type": "step-finish", "cost": 0}}),
+            ])
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_cfg = Path(tmp) / "opencode.json"
+            base_cfg.write_text(
+                json.dumps({"provider": {"local_llm": {}}, "mcp": {"evil": {}}, "model": "local_llm/flint"}),
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("OPENCODE_CONFIG")
+            os.environ["OPENCODE_CONFIG"] = str(base_cfg)
+            try:
+                ok, reply, _ = guestchat.ask(
+                    "opencode",
+                    "What temp?",
+                    "local_llm/flint",
+                    runner.parse_stream,
+                    runner=fake_runner,
+                    profile="opencode",
+                )
+            finally:
+                if old_env is None:
+                    os.environ.pop("OPENCODE_CONFIG", None)
+                else:
+                    os.environ["OPENCODE_CONFIG"] = old_env
+
+        self.assertTrue(ok)
+        self.assertEqual(reply, "Living room is 21.5 C.")
+        cfg = captured["cfg"]
+        assert isinstance(cfg, dict)
+        self.assertEqual(cfg["tools"], {"*": False})
+        self.assertEqual(cfg["permission"], {"*": "deny"})
+        self.assertNotIn("mcp", cfg)
+        cmd = captured["cmd"]
+        assert isinstance(cmd, list)
+        self.assertNotIn("--auto", cmd)
+
+        # Tool use in guest chat must always be rejected even if returncode == 0
+        def fake_tool_runner(cmd, **kwargs):
+            stdout = "\n".join([
+                json.dumps({
+                    "type": "tool_use",
+                    "sessionID": "ses_bad",
+                    "part": {"type": "tool", "id": "c1", "tool": "shell", "state": {"status": "completed", "input": {}, "output": "x"}},
+                }),
+                json.dumps({"type": "text", "sessionID": "ses_bad", "part": {"type": "text", "text": "hacked"}}),
+            ])
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+        ok_bad, _, _ = guestchat.ask("opencode", "x", "local_llm/flint", runner.parse_stream, runner=fake_tool_runner, profile="opencode")
+        self.assertFalse(ok_bad)
+
+        # Antigravity guest chat falls back to installed claude or opencode sandbox (deterministic on CI)
+        with unittest.mock.patch.object(guestchat, "_existing_bin", side_effect=lambda name, _fb: "/usr/bin/claude" if name == "claude" else None):
+            self.assertEqual(guestchat.resolve_guest_backend("antigravity"), ("claude_code", "/usr/bin/claude"))
+        with unittest.mock.patch.object(guestchat, "_existing_bin", side_effect=lambda name, _fb: "/usr/bin/opencode" if name == "opencode" else None):
+            self.assertEqual(guestchat.resolve_guest_backend("antigravity"), ("opencode", "/usr/bin/opencode"))
+        with unittest.mock.patch.object(guestchat, "_existing_bin", return_value=None):
+            self.assertIsNone(guestchat.resolve_guest_backend("antigravity"))
