@@ -1555,6 +1555,7 @@ class Runner:
                 status=status,
                 asked_iso=str(data.get("ts") or ""),
                 room_context=str(data.get("room_context") or ""),
+                entity_id=str(data.get("entity_context") or ""),
                 quote=str(data.get("quote_text") or "")[:MAX_QUOTE_CHARS],
             )
         except OSError as exc:

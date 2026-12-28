@@ -2047,6 +2047,34 @@ class TestNotificationState(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"id {nid}, topic bath_window", prompt)
         self.assertNotIn(nid, runner.build_job_prompt({"name": "j", "prompt": "p"}, [], now + 80 * 3600, tz))
 
+    def test_chatlog_exposes_single_entity_id(self) -> None:
+        chatlog.add_notification(
+            notification_id="explicit", title="Lock", body="b", iso="2026-12-28T10:00:00+00:00",
+            entity_id="lock.bike_room_lock", state="open", log_dir=self.dir,
+        )
+        chatlog.add_notification(
+            notification_id="derived", title="Garage", body="b", iso="2026-12-28T10:01:00+00:00",
+            state="open", resolve_when=[{"entity": "cover.garage_door", "op": "==", "value": "closed"}],
+            log_dir=self.dir,
+        )
+        chatlog.add_notification(
+            notification_id="multi", title="Kids", body="b", iso="2026-12-28T10:02:00+00:00",
+            state="open", resolve_when=[
+                {"entity": "sensor.ayda_co2", "op": "<", "value": "1200"},
+                {"entity": "sensor.kay_co2", "op": "<", "value": "1200"},
+            ],
+            log_dir=self.dir,
+        )
+        chatlog.add_exchange(
+            request_id="ex1", user_id="a", user="Why is it offline?", reply="Checking",
+            entity_id="sensor.hallway_ground_floor_remote_battery", log_dir=self.dir,
+        )
+        by_id = {m["id"]: m for m in chatlog.page_after("a")["items"]}
+        self.assertEqual(by_id["notif_explicit"].get("entity_id"), "lock.bike_room_lock")
+        self.assertEqual(by_id["notif_derived"].get("entity_id"), "cover.garage_door")
+        self.assertNotIn("entity_id", by_id["notif_multi"])
+        self.assertEqual(by_id["ex1"].get("entity_id"), "sensor.hallway_ground_floor_remote_battery")
+
 
 if __name__ == "__main__":
     unittest.main()

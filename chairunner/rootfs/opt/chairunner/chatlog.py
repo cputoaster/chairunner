@@ -62,6 +62,7 @@ def add_exchange(
     status: str = "ok",
     asked_iso: str = "",
     room_context: str = "",
+    entity_id: str = "",
     quote: str = "",
     ts: float | None = None,
     guest: bool = False,
@@ -78,6 +79,8 @@ def add_exchange(
     }
     if room_context:
         entry["room_context"] = room_context
+    if entity_id:
+        entry["entity_id"] = entity_id
     if quote:
         entry["quote"] = quote
     _append((log_dir or LOG_DIR) / (GUESTS_NAME if guest else HISTORY_NAME), entry)
@@ -90,6 +93,7 @@ def add_notification(
     body: str,
     iso: str,
     room_id: str = "",
+    entity_id: str = "",
     state: str = "",
     topic: str = "",
     resolve_when: list[dict[str, Any]] | None = None,
@@ -99,6 +103,8 @@ def add_notification(
     entry: dict[str, Any] = {"ts": time.time(), "iso": iso, "id": notification_id, "title": title, "body": body}
     if room_id:
         entry["room_id"] = room_id
+    if entity_id:
+        entry["entity_id"] = entity_id
     if state:
         entry["state"] = state
     if topic:
@@ -174,6 +180,17 @@ def _messages(entry: dict[str, Any]) -> list[dict[str, Any]]:
         for key, field in (("state", "notification_state"), ("state_iso", "notification_state_ts"), ("note", "notification_note")):
             if entry.get(key):
                 msg[field] = str(entry[key])
+        eid = str(entry.get("entity_id") or "").strip()
+        if not eid and isinstance(entry.get("resolve_when"), list):
+            unique_entities = {
+                str(c.get("entity") or "").strip()
+                for c in entry["resolve_when"]
+                if isinstance(c, dict) and str(c.get("entity") or "").strip()
+            }
+            if len(unique_entities) == 1:
+                eid = next(iter(unique_entities))
+        if eid:
+            msg["entity_id"] = eid
         return [msg]
     rid = str(entry["request_id"])
     question: dict[str, Any] = {
@@ -185,6 +202,8 @@ def _messages(entry: dict[str, Any]) -> list[dict[str, Any]]:
     }
     if entry.get("room_context"):
         question["room_context"] = str(entry["room_context"])
+    if entry.get("entity_id"):
+        question["entity_id"] = str(entry["entity_id"])
     if entry.get("quote"):
         question["quote"] = str(entry["quote"])
     answer = {

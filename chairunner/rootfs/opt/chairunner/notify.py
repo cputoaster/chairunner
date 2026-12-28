@@ -392,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             chatlog.set_notification_state(old, "replaced")
         chatlog.add_notification(
             notification_id=notif_id, title=args.title, body=args.body, iso=ts, room_id=args.room,
+            entity_id=args.entity,
             state="" if args.info else "open", topic=topic,
             resolve_when=None if args.info else conditions, resolve_minutes=hold,
         )
